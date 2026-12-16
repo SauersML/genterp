@@ -1,5 +1,5 @@
 """Run two versions of the repository on the same made-up records and compare everything they write."""
-import hashlib, json, math, os, re, subprocess, sys
+import hashlib, json, os, re, shutil, subprocess, sys
 from pathlib import Path
 
 RUNNER = r'''
@@ -136,6 +136,13 @@ def add_a_code(home):
     (etl / "vocab.json").write_text(json.dumps(vocab))
 
 
+def start(side, root, home, step):
+    env = {**os.environ, "HOME": str(home), "OMP_NUM_THREADS": "1", "PYTHONPATH": str(root), "HF_HUB_OFFLINE": "1"}
+    done = subprocess.run([sys.executable, "-c", RUNNER, *step], cwd=root, env=env, capture_output=True, text=True)
+    print(side, *step, "exit", done.returncode, "lines printed", done.stdout.count("\n") + done.stderr.count("\n"), flush=True)
+    return done
+
+
 CLOCK = re.compile(r"runtime$|per_second$|seconds$|elapsed|_time$|time$|timestamp|^created|^version$")
 def tidy(x, home):
     import numpy as np, torch
@@ -178,10 +185,11 @@ def go(side, root, out):
     make_etl(home)
     printed = {}
     for i, step in enumerate(STEPS):
-        if step == "add": add_a_code(home); continue
-        env = {**os.environ, "HOME": str(home), "OMP_NUM_THREADS": "1", "PYTHONPATH": str(root), "HF_HUB_OFFLINE": "1"}
-        done = subprocess.run([sys.executable, "-c", RUNNER, *step], cwd=root, env=env, capture_output=True, text=True)
-        print(side, *step, "exit", done.returncode, "lines printed", done.stdout.count("\n") + done.stderr.count("\n"), flush=True)
+        if step == "add":  # and start from the final model, not from a checkpoint
+            add_a_code(home)
+            for old_checkpoint in (home / "genterp" / "runs-tiny").glob("checkpoint-*"): shutil.rmtree(old_checkpoint)
+            continue
+        done = start(side, root, home, step)
         if done.returncode: print((done.stdout + done.stderr)[-5000:]); sys.exit(1)
         if step[0] in ("cindex", "rollout", "ancestors"): printed[f"printed {i} {step[0]}"] = [l for l in tidy(done.stdout, home).splitlines() if not re.search(r"START|DONE|\] |\d+(\.\d+)?s\b|elapsed|RSS", l)]
         if step[0] == "demo": printed["printed demo"] = re.findall(r"loss=\S+ time=\S+ mark=\S+ value=\S+", done.stdout)
@@ -203,5 +211,11 @@ from collections import Counter
 print("values per file:", dict(Counter(k.split(" ")[0].split("/")[-1] for k in old).most_common(40)))
 for k, v in old.items():
     if "cindex_mean" in k or "resuming" in k or "skipped" in k or "NaN" in k or "warm_start" in k: print("SEEN", k, v)
+for side, root in (("old", old_root), ("new", new_root)):
+    home = out / side
+    add_a_code(home); start(side, root, home, ["ancestors"])
+    done = start(side + ", resumed with one atom more,", root, home, ["train", "75", "0"])
+    print("   ", [l for l in (done.stdout + done.stderr).splitlines() if "Error" in l or "final model" in l][-2:])
+    if side == "new" and done.returncode: bad.append("resume")
 print("END", "failed" if bad else "passed")
 sys.exit(bool(bad))
