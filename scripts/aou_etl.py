@@ -841,9 +841,8 @@ def _death_events_sql(cdr: str) -> str:
     """One synthetic Death event per person with a death record.
 
     Sources from ``aou_death``, picking the row with the highest
-    ``primary_death_record`` flag and (as a tiebreaker) the earliest date —
-    same precedence pgsEngine uses for death-date resolution. We emit the
-    event at the resolved death date using the OMOP standard concept id for
+    ``primary_death_record`` flag and (as a tiebreaker) the earliest date.
+    We emit the event at the resolved death date using the OMOP standard concept id for
     Death (4306655), so the concept passes through normal vocab collapse and
     inherits SNOMED ancestor closure rather than being a synthetic-code
     outlier. The censor query (below) stops follow-up at death_date whenever
