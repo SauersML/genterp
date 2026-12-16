@@ -1,0 +1,207 @@
+"""Run two versions of the repository on the same made-up records and compare everything they write."""
+import hashlib, json, math, os, re, subprocess, sys
+from pathlib import Path
+
+RUNNER = r'''
+import dataclasses, hashlib, json, os, random, sys
+import numpy as np, torch
+torch.set_num_threads(1)
+random.seed(0); np.random.seed(0); torch.manual_seed(0)
+import genterp
+assert genterp.__file__.startswith(os.getcwd()), genterp.__file__
+step = sys.argv[1]
+if step == "ancestors":
+    import scripts.build_ancestors as b; b.main([])
+elif step.startswith("train"):
+    import genterp.train as t
+    t.MAX_STEPS = int(sys.argv[2]); t.WARMUP_STEPS = 5; t.WSD_DECAY_STEPS = 10
+    t.LOGGING_STEPS = 5; t.EVAL_STEPS = t.SAVE_STEPS = 15; t.BAG_LOSS_WEIGHT = float(sys.argv[3])
+    t.main(["--tiny"])
+elif step == "clt":
+    import genterp.clt_train as c
+    real = c.CLTTrainingConfig
+    c.CLTTrainingConfig = lambda **kw: real(**{**kw, "steps": int(sys.argv[2]), "eval_every": 20, "save_every": 40})
+    c.main(["--tiny"])
+elif step == "cindex":
+    import genterp.eval_cindex as e; e.main(["--tiny"])
+elif step == "rollout":
+    import genterp.eval_rollout as r; r.main(["--tiny"])
+elif step == "demo":
+    import runpy; runpy.run_module("genterp", run_name="__main__")
+elif step == "parts":
+    from genterp._synthetic import make_batch
+    from genterp.decode import decode_init, decode_step
+    out = {}
+    def put(name, x):
+        if torch.is_tensor(x): out[name] = [list(x.shape), str(x.dtype), hashlib.sha256(x.detach().contiguous().cpu().numpy().tobytes()).hexdigest()]
+        elif dataclasses.is_dataclass(x): [put(f"{name}.{f.name}", getattr(x, f.name)) for f in dataclasses.fields(x)]
+        elif isinstance(x, dict): [put(f"{name}.{k}", v) for k, v in x.items()]
+        elif isinstance(x, (list, tuple)): [put(f"{name}.{i}", v) for i, v in enumerate(x)]
+        else: out[name] = repr(x)
+    for seed in range(4):
+        for anc in (0, 7):
+            for per_subject in (False, True):
+                for bag in (0.0, 0.3):
+                    torch.manual_seed(seed)
+                    cfg = genterp.GenterpConfig(n_atoms=128, dim=32, n_heads=2, n_layers=3, n_static_blocks=1, k_static_summary=4, n_ancestor_rows=anc, n_ancestor_cols=3 if anc else 0, bag_loss_weight=bag, per_subject_loss_norm=per_subject, sampled_mark_negatives=16)
+                    model = genterp.Genterp(cfg)
+                    model.value_mod.set_stats(torch.randn(128), torch.rand(128) + 0.5, torch.rand(128) < 0.5)
+                    if anc:
+                        model.embed.set_ancestor_ids(torch.randint(0, anc + 1, (128, 3)))
+                        torch.nn.init.normal_(model.embed.ancestor_embedding.weight, std=0.1)
+                    batch = make_batch(B=4, T=14, n_atoms=128, seed=seed)
+                    if seed == 3: batch["event_pad"][1, 1:] = True; batch["censor_age"][2] = float("nan")
+                    g = torch.Generator().manual_seed(seed)
+                    batch["event_groups"] = torch.randint(0, 2, (4, 14), generator=g).cumsum(1) - 0
+                    batch["event_groups"] -= batch["event_groups"][:, :1].clone()
+                    for mode in ("train", "eval"):
+                        getattr(model, mode)(); model.zero_grad(set_to_none=True)
+                        key = f"{seed}/{anc}/{per_subject}/{bag}/{mode}"
+                        loss = model.loss(**batch); loss["loss"].backward()
+                        put(key, loss)
+                        put(key + "/grad", {n: p.grad if p.grad is not None else "none" for n, p in model.named_parameters()})
+                    batch.pop("event_groups")
+                    with torch.no_grad():
+                        put(key + "/forward", model(**batch, return_transcoder_acts=True))
+                        h, cache = decode_init(model, batch)
+                        put(key + "/init", h)
+                        age = batch["event_ages"].max(1).values
+                        for i in range(5):
+                            dt, mark = model.tpp.sample(h, min_delta_t=torch.full((4,), 3.0) if i % 2 else None)
+                            age = age + dt; h = decode_step(model, cache, mark, age, advance_mask=torch.arange(4) != i)
+                            put(f"{key}/step{i}", [dt, mark, h, cache.k, cache.v, cache.valid_length])
+                    for rank in (None, 3):
+                        torch.manual_seed(seed)
+                        clt = genterp.CrossLayerTranscoder(genterp.CLTConfig(n_layers=3, dim=32, n_features=20, off_diagonal_rank=rank))
+                        pre, mlp = genterp.harvest_transcoder_acts(model, batch)
+                        for _ in range(2):
+                            clt.zero_grad(); loss = clt.loss(pre, mlp); loss["loss"].backward()
+                            put(f"{key}/clt{rank}", loss); put(f"{key}/clt{rank}/grad", {n: p.grad for n, p in clt.named_parameters()})
+                            torch.optim.SGD(clt.parameters(), 0.01).step()
+                        put(f"{key}/clt{rank}/state", clt.state_dict())
+                        hidden = model(**batch)["hidden"][~batch["event_pad"]].detach()
+                        put(f"{key}/clt{rank}/out", genterp.feature_to_output_attribution(clt, model.tpp, hidden, pre, torch.ones(len(pre))))
+                        put(f"{key}/clt{rank}/graph", genterp.feature_to_feature_attribution_graph(clt, top_k_per_layer_pair=5, min_abs_weight=0.001 * seed, include_same_layer=seed % 2 == 0))
+                        put(f"{key}/clt{rank}/top", genterp.top_activating_examples(model, clt, batch, k=2))
+    (os.path.exists("/") and open(os.path.join(os.environ["HOME"], "genterp", "parts.json"), "w").write(json.dumps(out)))
+    print(len(out), "tensors and numbers")
+'''
+
+
+def make_etl(home):
+    import numpy as np
+    import polars as pl
+    r = np.random.default_rng(5)
+    etl = home / "genterp" / "etl"; cache = etl / "cache" / "made-up"; cache.mkdir(parents=True)
+    n_codes = 150
+    kinds = ["Condition"] * 70 + ["Drug"] * 30 + ["Measurement"] * 45 + ["Person"] * 5
+    codes = [f"{'SNOMED' if k == 'Condition' else 'OTHER'}/{1000 + i}" for i, k in enumerate(kinds)]
+    atom = {c: i + 1 for i, c in enumerate(codes)}
+    # Conditions 0-9 are diseases with six kinds each; the last three share the atom of the disease.
+    parent = {i: (i - 10) % 10 for i in range(10, 70)}
+    for i in range(67, 70): atom[codes[i]] = atom[codes[parent[i]]]
+    subjects, rows = [], []
+    for sid in range(1, 601):
+        split = "train" if sid <= 400 else "validation" if sid <= 480 else "test"
+        birth = int(r.integers(-900_000_000, 0)); first = max(birth + int(r.integers(20, 40) * 365.25 * 86400), 400_000_000)
+        last = min(first + int(r.uniform(15, 30) * 365.25 * 86400), 1_700_000_000)
+        n = 9000 if sid in (3, 450) else int(r.integers(1, 160))
+        liked = r.permutation(n_codes)[:25]
+        mine = [(birth, int(r.integers(146, 149)), None, 10), (birth, 149, None, 11)]
+        for t in np.sort(r.integers(first, last, max(n // 3, 1))):
+            for i in r.choice(liked if r.random() < .8 else np.arange(145), size=min(int(r.integers(1, 6)), 25), replace=False):
+                if kinds[i] == "Person": continue
+                mine.append((int(t), atom[codes[i]], float(r.normal(i, 3)) if kinds[i] == "Measurement" and r.random() < .8 else None, 1 + i % 5))
+        if sid % 23 == 0: mine.append((last, 150, None, 9))
+        mine.sort(key=lambda x: (x[0], x[1]))
+        subjects.append((sid, len(rows), len(rows) + len(mine) - 1, int(sid % 3), birth, last, split))
+        rows += [(sid, *m) for m in mine]
+    pl.DataFrame(rows, schema={"subject_id": pl.Int64, "time_seconds": pl.Int64, "atom": pl.Int64, "value": pl.Float64, "role": pl.Int64}, orient="row").write_parquet(etl / "events.parquet")
+    pl.DataFrame(subjects, schema=["subject_id", "start", "end", "sex", "birth_seconds", "censor_seconds", "split"], orient="row").write_parquet(etl / "subjects.parquet")
+    (etl / "vocab.json").write_text(json.dumps(atom))
+    (etl / "value_stats.json").write_text(json.dumps({codes[i]: {"mu": float(i), "sigma": 3.0} for i in range(100, 145)}))
+    (cache / "concept_codes.json").write_text(json.dumps([[5000 + i, c, k, "class", "S", f"concept {i}"] for i, (c, k) in enumerate(zip(codes, kinds))]))
+    (cache / "coverage_and_ancestors-1.json").write_text(json.dumps({
+        "coverage": [[5000 + i, int(600 - i)] for i in range(n_codes)],
+        "ancestors": [[5000 + i, [[5000 + i, 0]] + ([[5000 + parent[i], 1], [5000 + (parent[i] + 1) % 10, 2]] if i in parent else [])] for i in range(n_codes)]}))
+    (cache / "ohdsi_disease_phenotypes.json").write_text(json.dumps([{"concept_code": codes[i], "concept_name": f"disease {i}"} for i in range(10)]))
+    return codes
+
+
+def add_a_code(home):
+    """A later ETL run: one more atom, which changes the registry and the size of the tables."""
+    etl = home / "genterp" / "etl"
+    vocab = json.loads((etl / "vocab.json").read_text())
+    vocab["SNOMED/9999"] = max(vocab.values()) + 1
+    (etl / "vocab.json").write_text(json.dumps(vocab))
+
+
+CLOCK = re.compile(r"runtime$|per_second$|seconds$|elapsed|_time$|time$|timestamp|^created|^version$")
+def tidy(x, home):
+    import numpy as np, torch
+    if torch.is_tensor(x):
+        x = x.detach().cpu().contiguous()
+        return f"{tuple(x.shape)} {x.dtype} " + hashlib.sha256(x.reshape(-1).view(torch.uint8).numpy().tobytes() if x.numel() else b"").hexdigest()
+    if isinstance(x, np.ndarray): return f"{x.shape} {x.dtype} " + hashlib.sha256(x.tobytes()).hexdigest()
+    if isinstance(x, dict): return {str(k): tidy(v, home) for k, v in x.items() if not CLOCK.search(str(k))}
+    if isinstance(x, (list, tuple)): return [tidy(v, home) for v in x]
+    if isinstance(x, (str, Path)): return re.sub(r"((?:checkpoint|final)-\d+)-[0-9a-f]{6,}", r"\1-ID", str(x).replace(str(home), "HOME"))
+    if isinstance(x, (int, float, bool, type(None))): return repr(x)
+    return type(x).__name__ if not hasattr(x, "__dict__") else {"type": type(x).__name__, **tidy(vars(x), home)}
+
+def flat(x, at=""):
+    if isinstance(x, dict): return {k: v for key, value in x.items() for k, v in flat(value, f"{at}/{key}").items()}
+    if isinstance(x, list): return {k: v for i, value in enumerate(x) for k, v in flat(value, f"{at}/{i}").items()}
+    return {at: x}
+
+def everything(home):
+    import numpy as np, torch
+    from safetensors.torch import load_file
+    found = {}
+    for p in sorted((home / "genterp").rglob("*")):
+        if not p.is_file() or "etl/cache" in str(p): continue
+        name = tidy(str(p.relative_to(home / "genterp")), home)
+        if p.suffix == ".json": x = json.loads(p.read_text())
+        elif p.suffix == ".jsonl": x = [json.loads(line) for line in p.read_text().splitlines()]
+        elif p.suffix == ".safetensors": x = load_file(p)
+        elif p.suffix in (".pt", ".pth", ".bin"): x = torch.load(p, weights_only=False, map_location="cpu")
+        elif p.suffix == ".npz": x = dict(np.load(p, allow_pickle=True))
+        else: x = hashlib.sha256(p.read_bytes()).hexdigest()
+        found.update({f"{name} {k}": v for k, v in flat(tidy(x, home)).items()})
+    return found
+
+
+STEPS = [["ancestors"], ["parts"], ["train", "30", "0"], ["train", "45", "0"], "add", ["ancestors"], ["train", "60", "0.2"],
+         ["clt", "80"], ["clt", "120"], ["cindex"], ["rollout"], ["demo"]]
+def go(side, root, out):
+    home = out / side; home.mkdir(parents=True)
+    make_etl(home)
+    printed = {}
+    for i, step in enumerate(STEPS):
+        if step == "add": add_a_code(home); continue
+        env = {**os.environ, "HOME": str(home), "OMP_NUM_THREADS": "1", "PYTHONPATH": str(root), "HF_HUB_OFFLINE": "1"}
+        done = subprocess.run([sys.executable, "-c", RUNNER, *step], cwd=root, env=env, capture_output=True, text=True)
+        print(side, *step, "exit", done.returncode, "lines printed", done.stdout.count("\n") + done.stderr.count("\n"), flush=True)
+        if done.returncode: print((done.stdout + done.stderr)[-5000:]); sys.exit(1)
+        if step[0] in ("cindex", "rollout", "ancestors"): printed[f"printed {i} {step[0]}"] = [l for l in tidy(done.stdout, home).splitlines() if not re.search(r"START|DONE|\] |\d+(\.\d+)?s\b|elapsed|RSS", l)]
+        if step[0] == "demo": printed["printed demo"] = re.findall(r"loss=\S+ time=\S+ mark=\S+ value=\S+", done.stdout)
+        if step[0] == "train":
+            text = done.stdout + done.stderr
+            for word in ("skipped:", "NaN detected", "shape mismatch", "resuming model weights", "Traceback"): printed[f"printed {i} {word}"] = str(text.count(word))
+    return {**everything(home), **flat(printed)}
+
+
+old_root, new_root, out = (Path(a).resolve() for a in sys.argv[1:4])
+print("BEGIN")
+old, again, new = go("old", old_root, out), go("again", old_root, out), go("new", new_root, out)
+unsteady = {k for k in old.keys() | again.keys() if old.get(k) != again.get(k)}
+bad = sorted(k for k in (old.keys() | new.keys()) - unsteady if old.get(k) != new.get(k))
+print(f"{len(old)} values from the old code, {len(new)} from the new; {len(unsteady)} not repeatable with the old code; {len(bad)} different")
+for k in sorted(unsteady)[:15]: print("NOT REPEATABLE", k, "|", str(old.get(k))[:90], "|", str(again.get(k))[:90])
+for k in bad[:60]: print("DIFFERENT", k, "|", str(old.get(k))[:120], "|", str(new.get(k))[:120])
+from collections import Counter
+print("values per file:", dict(Counter(k.split(" ")[0].split("/")[-1] for k in old).most_common(40)))
+for k, v in old.items():
+    if "cindex_mean" in k or "resuming" in k or "skipped" in k or "NaN" in k or "warm_start" in k: print("SEEN", k, v)
+print("END", "failed" if bad else "passed")
+sys.exit(bool(bad))
