@@ -364,6 +364,21 @@ def test_ancestor_ids_round_trip_through_save_pretrained(tmp_path: Path):
     assert torch.equal(loaded.model.embed.ancestor_ids.cpu(), ancestor_ids)
 
 
+def test_a_checkpoint_with_fewer_atoms_keeps_the_current_ancestor_table():
+    old = _tiny_genterp_model(n_atoms=8, n_ancestor_rows=3)
+    old.model.embed.set_ancestor_ids(torch.ones(8, 2, dtype=torch.long))
+    current = _tiny_genterp_model(n_atoms=9, n_ancestor_rows=3)
+    ancestor_ids = torch.full((9, 2), 2, dtype=torch.long)
+    current.model.embed.set_ancestor_ids(ancestor_ids)
+    registry = {f"X/{atom}": atom for atom in range(1, 9)}
+    current.configure_atom_registry_remap({k: v for k, v in registry.items() if v < 8}, registry)
+
+    current.load_state_dict(old.state_dict())
+
+    assert torch.equal(current.model.embed.ancestor_ids, ancestor_ids)
+    assert current.model.embed.weight.shape == (9, current.model.cfg.dim)
+
+
 def test_old_checkpoint_without_ancestor_ids_loads_into_current_hierarchy():
     old = _tiny_genterp_model(n_atoms=8, n_ancestor_rows=3)
     old_state = old.state_dict()
