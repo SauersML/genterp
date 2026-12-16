@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import faulthandler
+import signal
 import sys
 import time
 from dataclasses import dataclass, field
@@ -43,3 +45,10 @@ class ProgressLogger:
 
 def count_parameters(model) -> int:
     return sum(p.numel() for p in model.parameters())
+
+
+def install_crash_diagnostics() -> None:
+    """Print Python stacks on a native crash and before SIGTERM or SIGHUP ends the process."""
+    faulthandler.enable()
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        faulthandler.register(sig, chain=True)
