@@ -600,6 +600,8 @@ def build_training_args(output_dir: str | Path, runtime: TorchRuntime) -> dict[s
         "eval_strategy": "steps",
         "eval_steps": EVAL_STEPS,
         "prediction_loss_only": True,
+        # An evaluation has a loss only if transformers knows which field of a batch holds the labels.
+        "label_names": ["target_atoms"],
         "logging_steps": LOGGING_STEPS,
         "logging_first_step": True,
         "optim": "adamw_torch" if runtime.precision == "fp32" else "adamw_torch_fused",

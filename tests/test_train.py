@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 import torch
 import transformers
 from transformers.trainer_pt_utils import LengthGroupedSampler
 
+from genterp.data import collate
 from genterp.runtime import TorchRuntime
 from genterp.train import (
     EVAL_STEPS,
@@ -326,6 +328,43 @@ def test_a_loaded_model_is_the_saved_one(tmp_path: Path):
         expected, found = dict(getattr(model, kind)()), dict(getattr(loaded, kind)())
         assert expected.keys() == found.keys()
         assert [name for name in expected if not torch.equal(expected[name], found[name])] == []
+
+
+class _Records:
+    """A woman with three events and a man with two."""
+
+    lengths = [3, 2]
+
+    def __len__(self) -> int:
+        return len(self.lengths)
+
+    def __getitem__(self, idx: int) -> dict:
+        n = self.lengths[idx]
+        return {
+            "sex": idx,
+            "static_atoms": [1],
+            "event_atoms": list(range(2, 2 + n)),
+            "event_ages": np.arange(1, 1 + n, dtype=np.float32) * 9000,
+            "event_values": np.full(n, np.nan, dtype=np.float32),
+            "event_groups": np.arange(n, dtype=np.int32),
+            "censor_age_days": 30000.0,
+        }
+
+
+def test_an_evaluation_logs_its_loss_the_parts_and_the_groups(tmp_path: Path):
+    trainer = GenterpTrainer(
+        model=_tiny_genterp_model(8),
+        args=transformers.TrainingArguments(**build_training_args(tmp_path, TorchRuntime(torch.device("cpu")))),
+        eval_dataset=_Records(),
+        data_collator=collate,
+    )
+    trainer.evaluate()
+
+    logged = trainer.state.log_history[-1]
+    assert np.isfinite([logged["eval_loss"], logged["eval_time_nll"], logged["eval_mark_nll"]]).all()
+    assert (logged["eval_group_sex_female_n"], logged["eval_group_sex_male_n"]) == (1, 1)
+    groups = [logged[f"eval_group_sex_{sex}_time_nll"] for sex in ("female", "male")]
+    assert logged["eval_worst_group_time_nll"] >= max(groups)
 
 
 def test_one_process_keeps_its_batch_size_beside_other_gpus(tmp_path: Path):
