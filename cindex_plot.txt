@@ -1,14 +1,7 @@
-"""Paste into a notebook cell. Runs `genterp.eval_cindex` if results don't
-already exist on disk, then plots a forest plot of Harrell's C-index per
-disease with bootstrap 95% confidence intervals.
+"""Paste into a notebook cell: a forest plot of Harrell's C-index per disease.
 
-Auto-detects tiny vs full: if `runs-tiny/cindex_arrays.npz` exists it uses
-that; if `runs/cindex_arrays.npz` exists it uses that. If neither, runs the
-eval on whichever model has a `final_checkpoint.json` (preferring tiny).
-
-Reads bootstrap CIs / cohort metadata straight from cindex_results.json
-(eval already does 500 resamples per disease) — no in-notebook re-bootstrap.
-The arrays npz is used only if you want to recompute Harrell's C from raw.
+Reads the results of `genterp.eval_cindex`, the newer of runs-tiny/ and runs/.
+If there are none, it first runs the evaluation on whichever model exists.
 """
 
 import json
@@ -23,32 +16,9 @@ from matplotlib.ticker import MaxNLocator
 CANDIDATE_DIRS = [Path.home() / "genterp" / "runs-tiny", Path.home() / "genterp" / "runs"]
 
 
-REQUIRED_NPZ_KEYS = ("disease_names", "risks", "time_to_event", "observed",
-                     "prior_case", "sex_eligible", "landmark_age_days")
-
-
-def _npz_has_all_keys(path: Path) -> bool:
-    """Stale eval outputs (pre per-subject-landmark, pre sex-eligible) lack
-    keys the plot now expects. Treat such files as "missing" so we re-run."""
-    try:
-        with np.load(path, allow_pickle=False) as f:
-            return all(k in f.files for k in REQUIRED_NPZ_KEYS)
-    except Exception:
-        return False
-
-
 def _run_eval_if_needed():
-    """If no fresh cindex_arrays.npz exists, find a trained model and run the eval.
-    A "fresh" file has every key in REQUIRED_NPZ_KEYS — stale files (from older
-    eval versions) trigger a delete + re-run so the plot doesn't KeyError."""
-    for d in CANDIDATE_DIRS:
-        npz = d / "cindex_arrays.npz"
-        if npz.is_file():
-            if _npz_has_all_keys(npz):
-                return
-            print(f"  stale {npz} (missing new fields); deleting and re-running eval")
-            npz.unlink()
-            (d / "cindex_results.json").unlink(missing_ok=True)
+    if any((d / "cindex_arrays.npz").is_file() for d in CANDIDATE_DIRS):
+        return
     runs_tiny = Path.home() / "genterp" / "runs-tiny"
     runs_full = Path.home() / "genterp" / "runs"
     if (runs_tiny / "final_checkpoint.json").is_file():
@@ -100,18 +70,11 @@ is_tiny = run_dir.name == "runs-tiny"
 meta = json.loads((run_dir / "cindex_results.json").read_text())
 arrays = np.load(run_dir / "cindex_arrays.npz", allow_pickle=False)
 disease_names = [str(s) for s in arrays["disease_names"].tolist()]
-risks = arrays["risks"]                      # (n_subjects, n_diseases)
-time_to_event = arrays["time_to_event"]       # (n_subjects, n_diseases)
-observed = arrays["observed"]                  # (n_subjects, n_diseases)
-prior_case = arrays["prior_case"]             # (n_subjects, n_diseases)
-sex_eligible = arrays["sex_eligible"]          # (n_subjects, n_diseases)
-landmark_age_days = arrays["landmark_age_days"]  # (n_subjects,)
-landmark_age_y = landmark_age_days / 365.25
+landmark_age_y = arrays["landmark_age_days"] / 365.25
 
 # ───────── header dump ─────────
 bar = "═" * 92
 sep = "─" * 92
-phen = meta.get("phenotype_info", {})
 lm_summary = meta.get("landmark_summary", {})
 print(bar)
 print(f"  source:        {run_dir}/cindex_arrays.npz   ({mtime_min:.1f} min ago)")
@@ -130,36 +93,29 @@ print(bar)
 
 # ───────── per-disease rows from results JSON ─────────
 rows = []
-for d_idx, name in enumerate(disease_names):
+for name in disease_names:
     m = meta["results"].get(name, {})
-    info = phen.get(name, {})
     rows.append({
         "name": name,
-        "sex_restriction": info.get("sex_restriction"),
-        "n_atoms": info.get("n_atoms"),
-        "prior_cases": m.get("prior_cases", 0),
-        "sex_excluded": m.get("sex_excluded", 0),
         "n_eligible": m.get("n_eligible", 0),
         "n_events": m.get("events", 0),
         "incidence_pct": m.get("incidence_pct", 0.0),
         "c_point": m.get("c_index"),
         "c_lo": m.get("c_index_lo"),
         "c_hi": m.get("c_index_hi"),
-        "n_pairs": m.get("n_pairs", 0),
     })
 
 name_w = max(len(r["name"]) for r in rows)
-print(f"  {'disease':<{name_w}}  {'sex':>3}  {'n_elig':>7}  {'evt':>4}  {'inc%':>5}  {'C (95% CI)':<26}")
+print(f"  {'disease':<{name_w}}  {'n_elig':>7}  {'evt':>4}  {'inc%':>5}  {'C (95% CI)':<26}")
 print(sep)
 for r in sorted(rows, key=lambda x: -(x["c_point"] or 0)):
-    sex_tag = r["sex_restriction"] or "-"
     if r["c_point"] is None:
         c_str = "  nan"
     elif r["c_lo"] is not None and r["c_hi"] is not None:
         c_str = f"{r['c_point']:.3f}  [{r['c_lo']:.3f}, {r['c_hi']:.3f}]"
     else:
         c_str = f"{r['c_point']:.3f}"
-    print(f"  {r['name']:<{name_w}}  {sex_tag:>3}  {r['n_eligible']:>7,}  "
+    print(f"  {r['name']:<{name_w}}  {r['n_eligible']:>7,}  "
           f"{r['n_events']:>4,}  {r['incidence_pct']:>4.1f}  {c_str}")
 
 summary = meta.get("summary")
@@ -209,8 +165,7 @@ for i, r in enumerate(plot_rows):
                    mec="white", mew=1.5, zorder=3)
 labels = []
 for r in plot_rows:
-    sex_tag = f" {r['sex_restriction']}" if r["sex_restriction"] else ""
-    labels.append(f"{r['name']}{sex_tag}  (n={r['n_eligible']:,}, k={r['n_events']:,})")
+    labels.append(f"{r['name']}  (n={r['n_eligible']:,}, k={r['n_events']:,})")
 ax_forest.set_yticks(y); ax_forest.set_yticklabels(labels, fontsize=10)
 ax_forest.set_xlabel("Harrell's C-index  (right-censored, 10-year horizon)")
 ax_forest.set_xlim(0.30, 1.0)

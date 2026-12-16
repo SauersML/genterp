@@ -19,7 +19,7 @@ import torch
 
 from genterp import Genterp
 from genterp.decode import decode_init, decode_step
-from tests._factories import make_batch, tiny_config
+from tests._factories import CPU, make_batch, tiny_config
 
 
 def _batch_with_length(n_atoms: int, *, seed: int = 0) -> dict:
@@ -194,8 +194,7 @@ def test_rollout_multi_horizon_snapshot_is_cumulative():
         n_chains=4, max_steps=20,
         horizon_offsets_days=horizon_offsets,
         atom_to_disease=atom_to_disease,
-        autocast_dtype=None,
-        device=torch.device("cpu"),
+        runtime=CPU,
     )
     # Shape: (B, n_horizons, n_diseases)
     assert risk.shape == (1, 3, 1)
@@ -250,8 +249,7 @@ def test_rollout_counts_hits_from_landmark_not_last_prefix_event():
         max_steps=1,
         horizon_offsets_days=(20.0,),
         atom_to_disease=atom_to_disease,
-        autocast_dtype=None,
-        device=torch.device("cpu"),
+        runtime=CPU,
     )
 
     assert risk.shape == (1, 1, 1)

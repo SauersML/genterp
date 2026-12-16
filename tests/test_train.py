@@ -47,8 +47,15 @@ class _LengthDataset:
 class _SaveModelTrainer:
     state = type("State", (), {"global_step": 7})()
 
+    def __init__(self, rank: int = 0) -> None:
+        self.rank = rank
+
+    def is_world_process_zero(self) -> bool:
+        return self.rank == 0
+
     def save_model(self, path: str) -> None:
-        _write_model_dir(Path(path))
+        if self.rank == 0:
+            _write_model_dir(Path(path))
 
 
 def _runtime(*, bf16: bool = True, fp16: bool = False, optim: str = "adamw_torch_fused") -> TorchRuntime:
@@ -141,6 +148,12 @@ def test_save_final_model_writes_versioned_final_and_pointer(tmp_path: Path):
     assert final_path is not None
     assert Path(final_path).name.startswith("final-7-")
     assert checkpoint_runtime_state(final_path) is not None
+
+
+def test_only_the_first_process_names_the_final_model(tmp_path: Path):
+    save_final_model(_SaveModelTrainer(rank=1), tmp_path, _runtime())
+
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_runtime_state_round_trips(tmp_path: Path):
