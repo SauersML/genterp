@@ -75,9 +75,6 @@ EVAL_SUBSAMPLE_SEED = 0
 # C-index precision depends on events, not subjects: 8192 people give about 80
 # events for a 1% disease. The standalone evals score the full cohort.
 CINDEX_MAX_SUBJECTS_IN_LOOP = 8192
-# Above 0, the mark projection also scores the atoms of the next time group as a set.
-BAG_LOSS_WEIGHT = 0.0
-BAG_LOSS_NEGATIVES = 256
 # Groups of the stratified eval loss: years at the last event, and number of events.
 AGE_BANDS = ("age_<18", "age_18_40", "age_40_65", "age_65_80", "age_80+")
 EVENT_BANDS = ("util_p0_64", "util_p64_256", "util_p256_1024", "util_p1024_3000", "util_p3000+")
@@ -689,8 +686,6 @@ def main(argv: list[str] | None = None) -> None:
         n_atoms=n_atoms,
         **size,
         n_ancestor_rows=len(ancestors[1]) if ancestors else 0,
-        bag_loss_weight=BAG_LOSS_WEIGHT,
-        bag_loss_negatives=BAG_LOSS_NEGATIVES,
     )
     setup.log(
         "model config",

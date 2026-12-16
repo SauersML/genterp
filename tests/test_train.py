@@ -346,7 +346,6 @@ class _Records:
             "event_atoms": list(range(2, 2 + n)),
             "event_ages": np.arange(1, 1 + n, dtype=np.float32) * 9000,
             "event_values": np.full(n, np.nan, dtype=np.float32),
-            "event_groups": np.arange(n, dtype=np.int32),
             "censor_age_days": 30000.0,
         }
 
