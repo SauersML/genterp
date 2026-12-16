@@ -342,6 +342,18 @@ def test_ancestor_ids_round_trip_through_save_pretrained(tmp_path: Path):
     assert torch.equal(loaded.model.embed.ancestor_ids.cpu(), ancestor_ids)
 
 
+def test_a_loaded_model_is_the_saved_one(tmp_path: Path):
+    model = _tiny_genterp_model(n_atoms=8, n_ancestor_rows=3)
+    model.save_pretrained(tmp_path)
+    loaded = GenterpForCausalLM.from_pretrained(tmp_path)
+
+    # named_buffers also has those that are not saved, such as the rotary frequencies.
+    for kind in ("named_parameters", "named_buffers"):
+        expected, found = dict(getattr(model, kind)()), dict(getattr(loaded, kind)())
+        assert expected.keys() == found.keys()
+        assert [name for name in expected if not torch.equal(expected[name], found[name])] == []
+
+
 def test_a_checkpoint_with_fewer_atoms_keeps_the_current_ancestor_table():
     old = _tiny_genterp_model(n_atoms=8, n_ancestor_rows=3)
     old.model.embed.set_ancestor_ids(torch.ones(8, 2, dtype=torch.long))

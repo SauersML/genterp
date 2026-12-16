@@ -140,6 +140,18 @@ class GenterpForCausalLM(transformers.PreTrainedModel):
             f"ckpt_atoms={len(checkpoint_registry):,} current_atoms={len(current_registry):,}"
         )
 
+    @classmethod
+    def from_pretrained(cls, path: str | Path) -> GenterpForCausalLM:
+        """Build the model, then load its weights.
+
+        The inherited method builds it without memory and fills in what the file
+        has. The rotary and time frequencies are not in the file, so they would be
+        whatever the memory held.
+        """
+        model = cls(GenterpHFConfig.from_pretrained(path))
+        load_model_state_from_dir(model, path)
+        return model.eval()
+
     def forward(self, **batch: torch.Tensor) -> dict[str, torch.Tensor]:
         return self.model.loss(**batch)
 

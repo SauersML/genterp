@@ -24,6 +24,7 @@ OMOP tables from BigQuery and writes, inside the workspace:
 | `events.parquet` | one row per event: subject, time, atom, value, role |
 | `subjects.parquet` | row range, sex, birth, end of observation, split |
 | `vocab.json` | code to atom, rare codes collapsed to a common ancestor |
+| `atom_registry.json` | the number of each atom, which later runs keep |
 | `value_stats.json` | median and spread per atom, training split only |
 
 Subjects are split 70/10/20 into train, validation and test by a hash of their
