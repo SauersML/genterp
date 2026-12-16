@@ -208,6 +208,16 @@ def go(side, root, out):
 
 old_root, new_root, out = (Path(a).resolve() for a in sys.argv[1:4])
 print("BEGIN")
+# Both must evaluate the saved model, or there is nothing to compare: the old code gets the new way of loading.
+with (old_root / "genterp" / "train.py").open("a") as f: f.write("""
+
+def _load_as_saved(cls, path):
+    from safetensors.torch import load_file
+    model = cls(GenterpHFConfig.from_pretrained(path))
+    model.load_state_dict(load_file(Path(path) / "model.safetensors"), strict=False)
+    return model.eval()
+GenterpForCausalLM.from_pretrained = classmethod(_load_as_saved)
+""")
 old, again, new = go("old", old_root, out), go("again", old_root, out), go("new", new_root, out)
 unsteady = {k for k in old.keys() | again.keys() if old.get(k) != again.get(k)}
 from collections import Counter
@@ -218,6 +228,7 @@ bad = sorted(k for k in (old.keys() & new.keys()) - unsteady if old[k] != new[k]
 for f in ("cindex_results", "cindex_rollout_results"):
     seen = [v for k, v in new.items() if f in k and re.search(r"/c_index(_lo|_hi)?$", k)]
     print(f, "C-indices and limits:", len(seen), "of them numbers:", sum(v != "None" for v in seen), seen[:12])
+    if all(v == "None" for v in seen): bad.append(f + " has no C-index")
 
 print(f"{len(old)} values from the old code, {len(new)} from the new, {len(old.keys() & new.keys())} in both; {len(unsteady)} not repeatable with the old code; {len(bad)} different")
 print("not repeatable, per file:", dict(Counter(k.split(" ")[0] for k in unsteady)))

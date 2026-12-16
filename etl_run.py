@@ -8,6 +8,8 @@ sys.path.insert(0, str(root))
 from scripts import aou_etl as etl
 assert etl.__file__.startswith(str(root)), etl.__file__
 etl.THRESHOLD = 15
+if os.environ.get("BREAK"):  # a control: one rule changed on purpose
+    first = etl.VALIDATION_SPLIT_PERCENT; etl.VALIDATION_SPLIT_PERCENT = first + 1; etl.THRESHOLD = 16
 
 con = duckdb.connect(); con.execute("SET TimeZone='UTC'; ATTACH ':memory:' AS p; CREATE SCHEMA p.d")
 r = np.random.default_rng(11)
@@ -77,7 +79,7 @@ def execute(sql, params):
     sql = sql.replace("HLL_COUNT.INIT(person_id, 12)", "ARRAY_AGG(DISTINCT person_id)").replace("HLL_COUNT.MERGE(cid_sketches.sketch)", "COUNT_PEOPLE(cid_sketches.sketch)")
     for p in params: sql = sql.replace(f"@{p.name}", "[" + ", ".join(map(str, p.values)) + "]")
     out = sqlglot.transpile(sql, read="bigquery", write="duckdb")[0].replace("COUNT_PEOPLE(cid_sketches.sketch)", "LEN(LIST_DISTINCT(FLATTEN(LIST(cid_sketches.sketch))))")
-    result = con.execute(out).arrow(); return result.read_all() if hasattr(result, "read_all") else result
+    result = con.execute(out); return result.to_arrow_table() if hasattr(result, "to_arrow_table") else result.fetch_arrow_table()
 class Job:
     state = "DONE"; error_result = None; timeline = []; query_plan = []; slot_millis = 0; schema = None; job_id = "job"; ended = None
     def __init__(self, sql, params):

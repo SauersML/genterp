@@ -9,7 +9,7 @@ for args in ([], ["--tiny"]):
     found = {}
     for side, root in (("old", old_root), ("new", new_root)):
         home = out / (side + "".join(args)); home.mkdir(parents=True)
-        done = subprocess.run([sys.executable, str(here / "etl_run.py"), str(root), str(library), *args], env={**os.environ, "HOME": str(home)}, capture_output=True, text=True)
+        done = subprocess.run([sys.executable, str(here / "etl_run.py"), str(root), str(library), *args], env={**os.environ, "HOME": str(home), "BREAK": "1" if control and side == "new" else ""}, capture_output=True, text=True)
         text = done.stdout + done.stderr
         print(side, *args, "exit", done.returncode, "lines", text.count("\n"), *[l for l in text.splitlines() if l.startswith("QUERIES")])
         if done.returncode: print(text[-4000:]); sys.exit(1)
@@ -32,4 +32,5 @@ for args in ([], ["--tiny"]):
         if not same and isinstance(a, list): print([p for p in zip(a, b) if p[0] != p[1]][:3])
     e, s = found["old"]["events.parquet"], found["old"]["subjects.parquet"]
     print("roles", dict(sorted(e["role"].value_counts().iter_rows())), "with value", e["value"].count(), "splits", dict(s["split"].value_counts().iter_rows()), "text codes", sum("=str:" in c for c in found["old"]["vocab.json"]))
+if control: print("a deliberately different rule was noticed in", bad, "tables"); sys.exit(not bad)
 print("END", "failed" if bad else "passed"); sys.exit(bool(bad))
