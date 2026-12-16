@@ -5,7 +5,7 @@ from pathlib import Path
 RUNNER = r'''
 import dataclasses, hashlib, json, os, random, sys
 import numpy as np, torch
-torch.set_num_threads(1)
+torch.set_num_threads(1); torch.use_deterministic_algorithms(True)
 random.seed(0); np.random.seed(0); torch.manual_seed(0)
 import genterp
 assert genterp.__file__.startswith(os.getcwd()), genterp.__file__
@@ -137,7 +137,8 @@ def add_a_code(home):
 
 
 def start(side, root, home, step):
-    env = {**os.environ, "HOME": str(home), "OMP_NUM_THREADS": "1", "PYTHONPATH": str(root), "HF_HUB_OFFLINE": "1"}
+    env = {**os.environ, "HOME": str(home), "OMP_NUM_THREADS": "1", "PYTHONPATH": str(root), "HF_HUB_OFFLINE": "1", "PYTHONHASHSEED": "0",
+           "MKL_CBWR": "COMPATIBLE", "MKL_NUM_THREADS": "1", "ATEN_CPU_CAPABILITY": "default", "OPENBLAS_NUM_THREADS": "1"}
     done = subprocess.run([sys.executable, "-c", RUNNER, *step], cwd=root, env=env, capture_output=True, text=True)
     print(side, *step, "exit", done.returncode, "lines printed", done.stdout.count("\n") + done.stderr.count("\n"), flush=True)
     return done
@@ -191,7 +192,7 @@ def go(side, root, out):
             continue
         done = start(side, root, home, step)
         if done.returncode: print((done.stdout + done.stderr)[-5000:]); sys.exit(1)
-        if step[0] in ("cindex", "rollout", "ancestors"): printed[f"printed {i} {step[0]}"] = [l for l in tidy(done.stdout, home).splitlines() if not re.search(r"START|DONE|\] |\d+(\.\d+)?s\b|elapsed|RSS", l)]
+        if step[0] in ("cindex", "rollout", "ancestors"): printed[f"printed {i} {step[0]}"] = [l for l in tidy(done.stdout, home).splitlines() if not re.search(r"START|DONE|\] |\d+(\.\d+)?s\b|elapsed|RSS|subj/s", l)]
         if step[0] == "demo": printed["printed demo"] = re.findall(r"loss=\S+ time=\S+ mark=\S+ value=\S+", done.stdout)
         if step[0] == "train":
             text = done.stdout + done.stderr
@@ -205,9 +206,10 @@ old, again, new = go("old", old_root, out), go("again", old_root, out), go("new"
 unsteady = {k for k in old.keys() | again.keys() if old.get(k) != again.get(k)}
 bad = sorted(k for k in (old.keys() | new.keys()) - unsteady if old.get(k) != new.get(k))
 print(f"{len(old)} values from the old code, {len(new)} from the new; {len(unsteady)} not repeatable with the old code; {len(bad)} different")
-for k in sorted(unsteady)[:15]: print("NOT REPEATABLE", k, "|", str(old.get(k))[:90], "|", str(again.get(k))[:90])
-for k in bad[:60]: print("DIFFERENT", k, "|", str(old.get(k))[:120], "|", str(new.get(k))[:120])
 from collections import Counter
+print("not repeatable, per file:", dict(Counter(k.split(" ")[0] for k in unsteady)))
+for k in sorted(unsteady)[:25]: print("NOT REPEATABLE", k, "|", str(old.get(k))[:90], "|", str(again.get(k))[:90])
+for k in bad[:60]: print("DIFFERENT", k, "|", str(old.get(k))[:120], "|", str(new.get(k))[:120])
 print("values per file:", dict(Counter(k.split(" ")[0].split("/")[-1] for k in old).most_common(40)))
 for k, v in old.items():
     if "cindex_mean" in k or "resuming" in k or "skipped" in k or "NaN" in k or "warm_start" in k: print("SEEN", k, v)
