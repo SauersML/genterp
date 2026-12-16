@@ -12,13 +12,17 @@ import json
 from pathlib import Path
 
 import numpy as np
+import polars as pl
 
+from genterp.data import AtomVocab, EventStore
 from genterp.eval_cindex import (
     DEFAULT_SWEEP_TOP_N,
     DiseasePhenotype,
     LandmarkDataset,
     SubjectIndex,
     _build_outcome_table,
+    _build_subject_index,
+    _resolve_disease_atom_sets,
     build_cohort_condition_phenotypes,
 )
 
@@ -283,3 +287,57 @@ def test_build_outcome_table_basic_phenotype_resolution():
     expected_window_days = 10 * 365.25
     np.testing.assert_allclose(t2e[0, 1], expected_window_days)
     np.testing.assert_allclose(t2e[1, 0], expected_window_days)
+
+
+def test_atoms_shared_with_unrelated_codes_are_not_disease_atoms(tmp_path: Path):
+    """A rare subtype that collapsed into a broad ancestor must not make every
+    diagnosis under that ancestor count as the disease."""
+    _write_etl_cache(
+        tmp_path,
+        concept_codes=[[1, "S/disease"], [2, "S/subtype"], [3, "S/rare"], [4, "S/unrelated"]],
+        coverage=[],
+        ancestors=[[1, []], [2, [[1, 1]]], [3, [[1, 1]]], [4, []]],
+    )
+    vocab = AtomVocab({"S/disease": 1, "S/subtype": 2, "S/rare": 7, "S/unrelated": 7})
+
+    _, atom_sets, info = _resolve_disease_atom_sets(
+        vocab, tmp_path, [DiseasePhenotype(name="D", root_code="S/disease")]
+    )
+
+    assert atom_sets == [{1, 2}]
+    assert info["D"]["n_mixed_atoms_excluded"] == 1
+
+
+def test_history_and_gap_ignore_demographic_and_unmapped_rows(tmp_path: Path):
+    day, year = 86400, int(365.25 * 86400)
+    events = pl.DataFrame(
+        {
+            "subject_id": [1, 1, 1, 1, 2, 2, 2],
+            #            race  event    event            unmapped   race  event          event
+            "time_seconds": [0, 45 * year, 49 * year, 50 * year - day, 0, 50 * year - 10 * day, 55 * year],
+            "atom": [9, 1, 2, 0, 9, 1, 2],
+            "value": [None] * 7,
+            "role": [10, 0, 0, 0, 10, 0, 0],
+        },
+        schema_overrides={"value": pl.Float64},
+    )
+    events.write_parquet(tmp_path / "events.parquet")
+    pl.DataFrame(
+        {
+            "subject_id": [1, 2],
+            "start": [0, 4],
+            "end": [3, 6],
+            "sex": [0, 1],
+            "birth_seconds": [0, 0],
+            "censor_seconds": [60 * year, 60 * year],
+            "split": ["test", "test"],
+        }
+    ).write_parquet(tmp_path / "subjects.parquet")
+
+    subjects = _build_subject_index(EventStore.from_parquet(tmp_path / "events.parquet"), tmp_path)
+
+    # Subject 2 has ten days of history before the landmark at 50, not 50 years.
+    assert [s.subject_id for s in subjects] == [1]
+    # The gap runs from the last event the model sees, not the unmapped row.
+    np.testing.assert_allclose(subjects[0].gap_to_landmark_days, 365.25)
+    assert subjects[0].last_event_idx_local == 1

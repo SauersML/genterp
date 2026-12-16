@@ -588,6 +588,21 @@ def _cache_json(path: Path, build: Callable[[], object]) -> object:
     return data
 
 
+PERSONS_CACHE_FILE = "persons-sex-at-birth.parquet"
+
+
+def _sex_sql() -> str:
+    """Sex at birth as 1 = male, 0 = female, 2 = other or not reported.
+
+    AoU codes ``person`` with survey-answer concepts (45880669 / 45878463), not
+    the OMOP gender concepts 8507 / 8532. Both pairs are accepted.
+    """
+    return (
+        "CASE WHEN sex_at_birth_concept_id IN (45880669, 8507) THEN 1 "
+        "WHEN sex_at_birth_concept_id IN (45878463, 8532) THEN 0 ELSE 2 END"
+    )
+
+
 def _non_drug_events_cte(cdr: str, with_time: bool, with_role: bool = False) -> str:
     """Combined non-drug, non-measurement, non-observation event stream.
 
@@ -821,9 +836,9 @@ def _death_events_sql(cdr: str) -> str:
     We emit the event at the resolved death date using the OMOP standard concept id for
     Death (4306655), so the concept passes through normal vocab collapse and
     inherits SNOMED ancestor closure rather than being a synthetic-code
-    outlier. The downstream censor query (below) makes death_date a hard
-    censor whenever it predates the observation-period end, so the model is
-    not asked to predict any events past death.
+    outlier. The censor query (below) stops follow-up at death_date whenever
+    it predates the observation-period end, and the dataset drops events
+    recorded after the day of death (``split_static_and_events``).
     """
     death_concept = DEATH_CONCEPT_ID
     return f"""
@@ -918,6 +933,29 @@ def _all_events_sql(cdr: str) -> str:
     """
 
 
+def _all_cids_cte(cdr: str) -> str:
+    """(person_id, cid) for every concept-backed source in ``_all_events_sql``.
+
+    Shared by coverage and own counts so the vocabulary threshold sees the
+    same subjects the event stream will emit, including under ``--tiny``.
+    """
+    tiny = _tiny_predicate("person_id")
+    sources = [
+        ("measurement", "measurement_concept_id", "measurement_concept_id > 0"),
+        ("observation", "observation_concept_id", "observation_concept_id > 0"),
+        ("observation", "value_as_concept_id", "value_as_concept_id > 0"),
+        ("aou_death", str(DEATH_CONCEPT_ID), "COALESCE(death_date, DATE(death_datetime)) IS NOT NULL"),
+        ("person", "race_concept_id", "race_concept_id > 0"),
+        ("person", "ethnicity_concept_id", "ethnicity_concept_id > 0"),
+    ]
+    selects = [
+        _non_drug_events_cte(cdr, with_time=False),
+        _drug_ingredient_events_cte(cdr, with_time=False),
+        *(f"SELECT person_id, {cid} AS cid FROM `{cdr}.{table}` WHERE {where}{tiny}" for table, cid, where in sources),
+    ]
+    return "\n      UNION ALL ".join(selects)
+
+
 def _coverage_sql(cdr: str) -> str:
     """Coverage = approximate distinct subjects with any descendant of each ancestor.
 
@@ -941,14 +979,7 @@ def _coverage_sql(cdr: str) -> str:
     """
     return f"""
     WITH events AS (
-      {_non_drug_events_cte(cdr, with_time=False)}
-      UNION ALL {_drug_ingredient_events_cte(cdr, with_time=False)}
-      UNION ALL SELECT person_id, measurement_concept_id AS cid FROM `{cdr}.measurement` WHERE measurement_concept_id > 0
-      UNION ALL SELECT person_id, observation_concept_id AS cid FROM `{cdr}.observation` WHERE observation_concept_id > 0
-      UNION ALL SELECT person_id, value_as_concept_id AS cid FROM `{cdr}.observation` WHERE value_as_concept_id IS NOT NULL AND value_as_concept_id > 0
-      UNION ALL SELECT person_id, {DEATH_CONCEPT_ID} AS cid FROM `{cdr}.aou_death` WHERE COALESCE(death_date, DATE(death_datetime)) IS NOT NULL
-      UNION ALL SELECT person_id, race_concept_id AS cid FROM `{cdr}.person` WHERE race_concept_id > 0
-      UNION ALL SELECT person_id, ethnicity_concept_id AS cid FROM `{cdr}.person` WHERE ethnicity_concept_id > 0
+      {_all_cids_cte(cdr)}
     ),
     cid_sketches AS (
       SELECT cid, HLL_COUNT.INIT(person_id, 12) AS sketch
@@ -1460,23 +1491,10 @@ def _own_counts_sql(cdr: str) -> str:
     even with the polars streaming engine. BQ has unlimited memory for this kind
     of distinct count — and the result is tiny (one row per cid, ~100K rows).
 
-    The UNION must mirror every source in ``_all_events_sql`` exactly, so the
-    threshold filter in ``collapse_vocabulary`` sees the same per-concept
-    patient counts that the events stream will materialize. The death and
-    demographics sources are included here so their concept ids survive the
-    threshold cut and end up as vocab atoms.
     """
-    death_concept = DEATH_CONCEPT_ID
     return f"""
     WITH events AS (
-      {_non_drug_events_cte(cdr, with_time=False)}
-      UNION ALL {_drug_ingredient_events_cte(cdr, with_time=False)}
-      UNION ALL SELECT person_id, measurement_concept_id AS cid FROM `{cdr}.measurement` WHERE measurement_concept_id > 0
-      UNION ALL SELECT person_id, observation_concept_id AS cid FROM `{cdr}.observation` WHERE observation_concept_id > 0
-      UNION ALL SELECT person_id, value_as_concept_id AS cid FROM `{cdr}.observation` WHERE value_as_concept_id IS NOT NULL AND value_as_concept_id > 0
-      UNION ALL SELECT person_id, {death_concept} AS cid FROM `{cdr}.aou_death` WHERE COALESCE(death_date, DATE(death_datetime)) IS NOT NULL
-      UNION ALL SELECT person_id, race_concept_id AS cid FROM `{cdr}.person` WHERE race_concept_id > 0
-      UNION ALL SELECT person_id, ethnicity_concept_id AS cid FROM `{cdr}.person` WHERE ethnicity_concept_id > 0
+      {_all_cids_cte(cdr)}
     )
     SELECT cid, COUNT(DISTINCT person_id) AS n
     FROM events
@@ -1555,8 +1573,6 @@ def _duckdb_connection(cache_dir: Path, label: str) -> duckdb.DuckDBPyConnection
     return con
 
 
-VALUE_STATS_SHRINKAGE_KAPPA = 50.0
-
 
 def _train_subject_ids_parquet(all_events_path: Path, cache_dir: Path, source_key: str) -> Path:
     """Materialize the train-split subject_id list to parquet for downstream JOINs.
@@ -1601,27 +1617,19 @@ def _cached_value_stats(
     cache_dir: Path,
     source_key: str,
     vocab_key: str,
-    shrinkage_kappa: float = VALUE_STATS_SHRINKAGE_KAPPA,
 ) -> dict[str, dict[str, float]]:
-    """Robust per-atom value stats: train-only median + 1.4826·MAD with shrinkage.
+    """Robust per-atom value stats on the train split: median and 1.4826·MAD.
 
-    Three changes vs the AVG / STDDEV_SAMP version:
+    Statistics are per *atom*, not per source code. Several codes can collapse
+    into one atom and the model holds one (μ, σ) per atom, so per-code values
+    would be decided by whichever code was read last. Each atom is reported
+    under its first source code, which the loader maps back to the atom.
 
-      1. Train-only: rows from validation/test subjects are dropped before any
-         aggregation, so held-out NLL is computed against normalizers the
-         training data didn't see.
-      2. Robust: median is insensitive to long-tailed lab values; 1.4826·MAD
-         is the Gaussian-consistent scale (Var ≈ (1.4826·MAD)² for N(μ,σ²)),
-         and outliers no longer dominate σ̂.
-      3. Shrinkage: low-count atoms get pulled toward a global (median, MAD)
-         prior with weight κ. For κ = 50 an atom with n = 500 contributes
-         n/(n+κ) ≈ 0.91 of its own signal; an atom with n = 50 contributes
-         ~0.50. Without this, rare codes can land arbitrary μ̂/σ̂ from a
-         handful of observations.
-
-    All numeric work happens inside DuckDB on the train subset; the JSON
-    cache key is bumped to ``robust-v1`` so a stale AVG/STDDEV stats file
-    on disk won't be re-read.
+    There is no shrinkage toward a global prior. Labs have unrelated units, so
+    a pooled median says nothing about any of them, and atoms with fewer than
+    ``THRESHOLD`` values are excluded anyway. When more than half the values
+    are identical the MAD is 0, so σ falls back to the standard deviation, and
+    to 1 for a constant.
     """
     train_ids_path = _train_subject_ids_parquet(all_events_path, cache_dir, source_key)
 
@@ -1629,83 +1637,47 @@ def _cached_value_stats(
         con = _duckdb_connection(cache_dir, "value_stats")
         try:
             t0 = time.monotonic()
-            # filtered_events: train-split rows with finite numeric values.
-            # Materialized once so the per-code MEDIAN/MAD passes don't each
-            # re-scan all_events.parquet (a B+-row table). DuckDB respects
-            # the memory_limit set by _duckdb_connection and spills to the
-            # configured temp_directory if the materialized set is large.
+            con.register("atom_map", pa.table({
+                "code": pa.array(list(atom_idx), type=pa.string()),
+                "atom": pa.array(list(atom_idx.values()), type=pa.uint32()),
+            }))
+            # Materialized once so the median and MAD passes don't each re-scan
+            # the billion-row table; DuckDB spills it to disk if it is large.
             con.execute(
                 f"""
                 CREATE TEMP TABLE filtered_events AS
-                SELECT e.code, e.value
+                SELECT am.atom, e.value
                 FROM read_parquet('{all_events_path.as_posix()}') e
-                JOIN read_parquet('{train_ids_path.as_posix()}') t
-                  USING (subject_id)
-                WHERE e.value IS NOT NULL
-                  AND e.value = e.value
-                  AND ABS(e.value) < 1e308
-                """
-            )
-            (n_filt,) = con.execute("SELECT COUNT(*) FROM filtered_events").fetchone()
-            mu_global_row = con.execute("SELECT MEDIAN(value) FROM filtered_events").fetchone()
-            mu_global = float(mu_global_row[0] or 0.0)
-            mad_global_row = con.execute(
-                "SELECT MEDIAN(ABS(value - ?)) FROM filtered_events",
-                [mu_global],
-            ).fetchone()
-            sigma_global = max(1.4826 * float(mad_global_row[0] or 0.0), 1e-6)
-            con.execute(
-                f"""
-                CREATE TEMP TABLE code_med AS
-                SELECT code, MEDIAN(value) AS mu, COUNT(*) AS n
-                FROM filtered_events
-                GROUP BY code
-                HAVING COUNT(*) >= {THRESHOLD}
+                JOIN read_parquet('{train_ids_path.as_posix()}') t USING (subject_id)
+                JOIN atom_map am USING (code)
+                WHERE e.value IS NOT NULL AND isfinite(e.value) AND ABS(e.value) < 1e308
                 """
             )
             rows = con.execute(
-                """
-                SELECT m.code,
-                       m.mu,
-                       1.4826 * COALESCE(MEDIAN(ABS(f.value - m.mu)), 0.0) AS sigma_raw,
-                       m.n
-                FROM code_med m
-                JOIN filtered_events f USING (code)
-                GROUP BY m.code, m.mu, m.n
+                f"""
+                WITH med AS (
+                    SELECT atom, MEDIAN(value) AS mu, COUNT(*) AS n
+                    FROM filtered_events GROUP BY atom HAVING COUNT(*) >= {THRESHOLD}
+                )
+                SELECT m.atom, m.mu, 1.4826 * MEDIAN(ABS(f.value - m.mu)), STDDEV_POP(f.value), m.n
+                FROM med m JOIN filtered_events f USING (atom)
+                GROUP BY m.atom, m.mu, m.n
                 """
             ).fetchall()
-            _log(
-                f"duckdb[value_stats] train_rows={int(n_filt):,} codes={len(rows):,} "
-                f"mu_global={mu_global:.3g} sigma_global={sigma_global:.3g} "
-                f"shrinkage_kappa={shrinkage_kappa} in {time.monotonic()-t0:.1f}s"
-            )
+            _log(f"duckdb[value_stats] atoms={len(rows):,} in {time.monotonic()-t0:.1f}s")
         finally:
             con.close()
 
-        out: dict[str, dict[str, float]] = {}
-        for code, mu, sigma_raw, n in rows:
-            if code not in atom_idx:
-                continue
-            n_f = float(n)
-            mu_raw = float(mu)
-            sigma_clean = max(float(sigma_raw), 1e-6)
-            mu_shrunk = (n_f * mu_raw + shrinkage_kappa * mu_global) / (n_f + shrinkage_kappa)
-            var_shrunk = (
-                n_f * sigma_clean * sigma_clean
-                + shrinkage_kappa * sigma_global * sigma_global
-            ) / (n_f + shrinkage_kappa)
-            sigma_shrunk = max(var_shrunk**0.5, 1e-6)
-            out[code] = {
-                "mu": mu_shrunk,
-                "sigma": sigma_shrunk,
-                "mu_raw": mu_raw,
-                "sigma_raw": sigma_clean,
-                "n": int(n),
-            }
-        return out
+        first_code: dict[int, str] = {}
+        for code in sorted(atom_idx):
+            first_code.setdefault(atom_idx[code], code)
+        return {
+            first_code[int(atom)]: {"mu": float(mu), "sigma": float(mad or sd or 1.0), "n": int(n)}
+            for atom, mu, mad, sd, n in rows
+        }
 
     payload = _cache_json(
-        cache_dir / f"value_stats-robust-v1-{source_key}-{vocab_key}.json", build
+        cache_dir / f"value_stats-atom-v2-{source_key}-{vocab_key}.json", build
     )
     return {
         str(code): {"mu": float(stats["mu"]), "sigma": float(stats["sigma"])}
@@ -2017,7 +1989,7 @@ def main(argv: list[str] | None = None) -> None:
 
     _WORK.start_unit(
         "compute per-atom value stats",
-        "DuckDB train-split median + 1.4826·MAD per code (HAVING n>=THRESHOLD) with global shrinkage; spills to disk under PRAGMA memory_limit",
+        "DuckDB train-split median + 1.4826·MAD per atom (HAVING n>=THRESHOLD); spills to disk under PRAGMA memory_limit",
     )
     vocab_key = _stable_json_fingerprint(atom_idx)
     published_stats = out_dir / "value_stats.json"
@@ -2061,11 +2033,11 @@ def main(argv: list[str] | None = None) -> None:
 
     _WORK.start_unit("pull person demographics", "sex and birth timestamp from OMOP person")
     persons = _cache_parquet(
-        cache_dir / "persons.parquet",
+        cache_dir / PERSONS_CACHE_FILE,
         lambda: _arrow_to_polars(
             _query_to_arrow(client(), f"""SELECT
                   CAST(person_id AS INT64) AS subject_id,
-                  IF(gender_concept_id = 8507, 1, 0) AS sex,
+                  {_sex_sql()} AS sex,
                   UNIX_SECONDS(COALESCE(
                     birth_datetime,
                     TIMESTAMP(DATE(year_of_birth, COALESCE(month_of_birth, 1), COALESCE(day_of_birth, 1)))
@@ -2141,7 +2113,7 @@ def main(argv: list[str] | None = None) -> None:
     subjects_path = cache_dir / (
         f"subjects-{source_key}-{vocab_key}-"
         f"split_test{TEST_SPLIT_PERCENT}_validation{VALIDATION_SPLIT_PERCENT}"
-        f"_temporal{TEMPORAL_OOD_CUTOFF_YEAR}.parquet"
+        f"_temporal{TEMPORAL_OOD_CUTOFF_YEAR}_sex-at-birth.parquet"
     )
     subjects = _cache_parquet(subjects_path, lambda: subjects)
     _publish(subjects_path, out_dir / "subjects.parquet")

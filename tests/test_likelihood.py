@@ -17,6 +17,7 @@ from genterp.data import (
     collate,
     split_static_and_events,
 )
+from genterp.eval_cindex import _compute_disease_risks
 from tests._factories import make_batch, tiny_config
 
 DAY = 86400
@@ -159,3 +160,38 @@ def test_sampling_past_a_gap_deep_in_the_tail_is_finite():
 
     assert torch.isfinite(delta).all()
     assert (delta >= 2999.0).all() and (delta < 3100.0).all()
+
+
+class _Wrapper(torch.nn.Module):
+    def __init__(self, inner: Genterp):
+        super().__init__()
+        self.model = inner
+
+
+def test_disease_risk_matches_brute_force_integral():
+    cfg = tiny_config(n_atoms=32)
+    torch.manual_seed(3)
+    inner = Genterp(cfg).eval()
+    hidden = torch.randn(2, cfg.dim)
+    gap = torch.tensor([3.0, 40.0])
+    atoms = torch.tensor([2, 5, 9])
+    membership = torch.tensor([[1.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+    horizon = 200.0
+    with torch.no_grad():
+        score, _, total = _compute_disease_risks(
+            _Wrapper(inner), hidden, gap, atoms, membership, horizon, n_grid=200
+        )
+        for row in range(2):
+            t = torch.linspace(float(gap[row]), float(gap[row]) + horizon, 100_001, dtype=torch.float64)
+            log_w, mu, log_sigma = (p[row].double() for p in inner.tpp.time_params(hidden))
+            mix = torch.distributions.MixtureSameFamily(
+                torch.distributions.Categorical(logits=log_w),
+                torch.distributions.LogNormal(mu, log_sigma.exp()),
+            )
+            hazard = mix.log_prob(t).exp() / (1.0 - mix.cdf(t))
+            mark_p = inner.tpp.mark_log_probs(hidden[row].expand(t.numel(), -1), t.float())[:, atoms].double().exp()
+            expected_total = torch.trapezoid(hazard, t)
+            expected = torch.trapezoid(hazard.unsqueeze(-1) * (mark_p @ membership.T.double()), t, dim=0)
+
+            assert total[row].item() == pytest.approx(expected_total.item(), rel=1e-3)
+            torch.testing.assert_close(score[row], expected / expected_total.sqrt(), rtol=5e-3, atol=0.0)

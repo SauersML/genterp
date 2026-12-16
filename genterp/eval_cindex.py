@@ -21,15 +21,20 @@ Landmark survival analysis. For each subject in the test split:
      are PREVALENT (excluded for that disease) if any pre-landmark event hits
      the set. Sex-restricted phenotypes only apply to the matching sex.
 
-Model risk for the set is the cumulative incidence under the marked TPP:
+Model risk for the set is a ranking score built from the marked TPP:
 
-    λ_set(Δt | h)   = p_time(Δt | h) · ( Σ_{a∈set} p_mark(a | h, Δt) ) / S(Δt | h)
-    risk_set        = 1 - exp( -∫_{gap}^{gap+HORIZON} λ_set(Δt | h) dΔt )
+    Λ_set   = ∫_{gap}^{gap+HORIZON} λ(Δt | h) · Σ_{a∈set} p_mark(a | h, Δt) dΔt
+    score   = Λ_set / sqrt(Λ_total)
 
-Where gap = landmark_age - last_event_age. Equivalent to summing per-atom
-cumulative hazards and exponentiating once. Stationarity assumption (h
-doesn't drift over horizon) is the only approximation; cumulative-incidence
-is bounded in [0, 1] and correctly handles multi-event futures.
+where gap = landmark_age - last_event_age, λ is the hazard of the next event
+and Λ_total is its integral over the same window. The square root is an
+empirical compromise between ranking by Λ_set, which rewards any patient with
+frequent visits, and by the pure share Λ_set / Λ_total. The score is only a
+ranking: it is not a probability and says nothing about calibration.
+
+Two approximations matter. h is frozen at the last event before the landmark
+for the whole horizon, and λ is the hazard of the *next* timestamp only, so
+the extra atoms recorded at one timestamp are not counted.
 
 Public API (used by genterp.train for periodic in-loop eval):
   - prepare_cindex_cohort(etl_dir, vocab, *, events, ...) → CindexCohort
@@ -57,8 +62,14 @@ import torch
 from sksurv.metrics import concordance_index_censored
 from torch.utils.data import DataLoader, Dataset
 
-from genterp.data import PAD_ATOM, STATIC_ROLES, AtomVocab, EventStore, _derive_event_groups, collate
-from genterp.modeling import _log_ndtr
+from genterp.data import (
+    PAD_ATOM,
+    AtomVocab,
+    EventStore,
+    _derive_event_groups,
+    collate,
+    split_static_and_events,
+)
 from genterp.progress import ProgressLogger
 from genterp.runtime import accelerator_label, configure_torch_runtime
 from genterp.train import GenterpForCausalLM, ensure_loaded_ancestors, final_model_path
@@ -96,7 +107,7 @@ EVAL_BATCH_SIZE = 16
 DATALOADER_WORKERS = 2
 MAX_EVENTS = 4096
 
-# AoU sex encoding: aou_etl.py uses IF(gender_concept_id = 8507, 1, 0).
+# Sex encoding from aou_etl.py; 2 means other or not reported.
 SEX_MALE_CODE = 1
 SEX_FEMALE_CODE = 0
 
@@ -133,7 +144,6 @@ def _build_subject_index(events: EventStore, etl_dir: Path, *, split: str = "tes
     skipped_short_history = 0
     skipped_short_followup = 0
     skipped_stale_gap = 0
-    skipped_no_window = 0
     for r in split_rows:
         start, end = int(r["start"]), int(r["end"])
         birth_seconds = float(r["birth_seconds"])
@@ -142,9 +152,16 @@ def _build_subject_index(events: EventStore, etl_dir: Path, *, split: str = "tes
         if n_rows <= 1:
             skipped_no_history += 1
             continue
-        time_seconds = events.time_seconds.slice(start, n_rows).to_numpy()
-        ages_days = (time_seconds - birth_seconds) / 86400.0
-        ages_days = ages_days[ages_days >= 0]
+        # Only rows the model sees as events count as history. Race and
+        # ethnicity rows sit at birth, so including them made every history
+        # look decades long; PAD rows made the gap to the landmark too short.
+        _, event_idx, ages_days = split_static_and_events(
+            events.atom.slice(start, n_rows).to_numpy(),
+            events.time_seconds.slice(start, n_rows).to_numpy(),
+            events.role.slice(start, n_rows).to_numpy(),
+            birth_seconds,
+        )
+        ages_days = ages_days[event_idx]
         if ages_days.size == 0:
             skipped_no_history += 1
             continue
@@ -166,19 +183,6 @@ def _build_subject_index(events: EventStore, etl_dir: Path, *, split: str = "tes
         if gap > MAX_GAP_DAYS:
             skipped_stale_gap += 1
             continue
-        # Edge: landmark could clip to LANDMARK_AGE_MIN even when censor is
-        # earlier (rare). Skip if the resulting window is degenerate.
-        if landmark_age + HORIZON_DAYS <= landmark_age + 1:
-            skipped_no_window += 1
-            continue
-        # last_event_idx is the position of the last event with age < landmark
-        # within the FULL subject window. Used downstream by eval_rollout to
-        # rank subjects by history length when subsampling. Must apply the
-        # same negative-age filter as the eligibility check above, otherwise
-        # pre-birth junk rows inflate the count and bias the "longest history"
-        # subsample toward subjects with the most bad source rows.
-        full_ages = (events.time_seconds.slice(start, n_rows).to_numpy() - birth_seconds) / 86400.0
-        last_event_idx_local = int(((full_ages >= 0) & (full_ages < landmark_age)).sum()) - 1
         eligible.append(SubjectIndex(
             subject_id=int(r["subject_id"]),
             start=start,
@@ -186,7 +190,7 @@ def _build_subject_index(events: EventStore, etl_dir: Path, *, split: str = "tes
             birth_seconds=birth_seconds,
             censor_seconds=censor_seconds,
             sex=int(r.get("sex", 0) or 0),
-            last_event_idx_local=last_event_idx_local,
+            last_event_idx_local=int(before.sum()) - 1,
             last_event_age_days=last_event_age,
             first_event_age_days=first_event_age,
             landmark_age_days=float(landmark_age),
@@ -231,16 +235,12 @@ class LandmarkDataset(Dataset):
         times = self.events.time_seconds.slice(s.start, n_rows).to_numpy()
         values = self.events.value.slice(s.start, n_rows).to_numpy()
         roles = self.events.role.slice(s.start, n_rows).to_numpy()
-        delta_days = (times - s.birth_seconds) / 86400.0
-        real_atom = atoms != PAD_ATOM
-        is_static = np.isin(roles, list(STATIC_ROLES))
-        static_mask = is_static & real_atom
-        event_mask = (~is_static) & real_atom & (delta_days >= 0.0) & (delta_days < s.landmark_age_days)
-        event_idx_local = np.where(event_mask)[0][-self.max_events:]
+        static_idx, event_idx, delta_days = split_static_and_events(atoms, times, roles, s.birth_seconds)
+        event_idx_local = event_idx[delta_days[event_idx] < s.landmark_age_days][-self.max_events:]
         event_times = times[event_idx_local]
         return {
             "sex": s.sex,
-            "static_atoms": atoms[static_mask].astype(np.int64).tolist(),
+            "static_atoms": atoms[static_idx].astype(np.int64).tolist(),
             "event_atoms": atoms[event_idx_local].astype(np.int64).tolist(),
             "event_ages": delta_days[event_idx_local].astype(np.float32),
             "event_values": values[event_idx_local].astype(np.float32),
@@ -444,8 +444,15 @@ def _resolve_disease_atom_sets(
 
     Callers must supply ``phenotypes`` explicitly — typically from
     :func:`build_cohort_condition_phenotypes` (OHDSI Condition sweep).
+
+    A rare descendant can collapse into an ancestor that sits outside the
+    disease, or above it. Such an atom also fires for unrelated diagnoses, so
+    an atom belongs to the disease only if every code that maps to it does.
     """
     cache = _load_cohort_concept_cache(etl_dir)
+    codes_by_atom: dict[int, list[str]] = defaultdict(list)
+    for code, atom in vocab.code_to_atom.items():
+        codes_by_atom[atom].append(code)
 
     resolved_phenotypes: list[DiseasePhenotype] = []
     atom_sets: list[set[int]] = []
@@ -461,17 +468,20 @@ def _resolve_disease_atom_sets(
             if verbose:
                 print(f"  [skip] {pheno.name} — root {pheno.root_code} has no cohort descendants")
             continue
+        desc_codes = {cache.cid_to_code[cid] for cid in desc_cids if cid in cache.cid_to_code}
         atoms: set[int] = set()
+        mixed_atoms: set[int] = set()
         sample_codes: list[str] = []
-        for cid in desc_cids:
-            code = cache.cid_to_code.get(cid)
-            if code is None:
-                continue
+        for code in sorted(desc_codes):
             aid = vocab.encode(code)
-            if aid != PAD_ATOM:
-                atoms.add(aid)
-                if len(sample_codes) < 4:
-                    sample_codes.append(code)
+            if aid == PAD_ATOM:
+                continue
+            if not desc_codes.issuperset(codes_by_atom[aid]):
+                mixed_atoms.add(aid)
+                continue
+            atoms.add(aid)
+            if len(sample_codes) < 4:
+                sample_codes.append(code)
         if not atoms:
             if verbose:
                 print(f"  [skip] {pheno.name} — {len(desc_cids)} descendants but none survived vocab collapse")
@@ -486,6 +496,7 @@ def _resolve_disease_atom_sets(
             "min_gap_days": pheno.min_gap_days,
             "n_descendant_cids": len(desc_cids),
             "n_atoms": len(atoms),
+            "n_mixed_atoms_excluded": len(mixed_atoms),
             "sample_codes": sample_codes,
             "cohort_coverage": cache.coverage.get(int(root_cid), 0),
         }
@@ -629,183 +640,39 @@ def _compute_disease_risks(
     set_membership: torch.Tensor,
     horizon_days: float,
     n_grid: int,
-) -> tuple[torch.Tensor, dict[str, float]]:
-    """Per-disease ranking score = Λ_A / Λ_total^α with α = 0.5 (sqrt).
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return ``(score, landmark_mark_prob, cum_hazard_total)``.
 
-    Three formulations have been tried here; this is the empirical compromise:
+    ``score`` is Λ_set / sqrt(Λ_total), shape (B, n_diseases). The compensator
+    of the next event has a closed form, Λ(a, b) = log S(a) - log S(b), so the
+    grid is only used to average the mark probability inside each interval.
+    Λ_total is exact even for mixture components far narrower than a grid step.
 
-    1. score = 1 - exp(-Λ_A) (original): approximates P(first event is A
-       within horizon). Multiplies p(A|h,t) by patient rate λ_total(t).
-       The rate factor is a CONFOUND for chronic conditions but also a
-       SIGNAL for utilization-driven outcomes.
-    2. score = Λ_A / Λ_total (pure ratio): cancels the rate factor; loses
-       the utilization signal for the codes where it was real.
-    3. score = Λ_A / sqrt(Λ_total) (current, α=0.5): hedge between the two.
-
-    Numerics (this was a long-debugged source of bit-identical eval outputs):
-      * All hazard math in fp64. fp32 (and certainly bf16) routinely
-        underflowed `cum_hazard_total` to its floor while the per-subject
-        variation in `cum_hazard_per_atom` had been clamped to the same
-        floor, so risks became deterministic functions of `gap_days` and
-        `set_membership` only — bit-identical across weight updates.
-      * Inner clamps widened to ±200 in log-space (vs the old ±30). At
-        fp64, ±30 was inside the *signal* range — small weight changes
-        landing the hazard near the clamp produced identical clipped
-        outputs. ±200 only catches genuine NaN/Inf from the TPP.
-      * Redundant `log_sigma`/`mu`/`log_w` clamps removed — the model's
-        own `time_params` already clamps `log_sigma` to ±5 and softmaxes
-        `log_w`, so the eval re-clamp was a no-op masquerading as safety.
-      * Saturation telemetry returned alongside scores. The caller
-        aggregates and surfaces it in the per-eval log so degeneracy
-        becomes immediately visible instead of silently producing a
-        weight-invariant 0.4757 mean.
-      * Mark-marginal fallback when the TPP integral degenerates (score
-        std collapses below 1e-15). Falls back to per-atom mark
-        probability at the landmark timestamp — depends on the mark head
-        and embedding (which train fine even when the TPP head has
-        miscalibrated under a distribution shift), so the C-index still
-        moves with weights.
+    ``landmark_mark_prob`` is the set's mark probability at the landmark. The
+    caller ranks by it when the time head has collapsed (Λ_total ≈ 0).
     """
-    device = h_last.device
     B, D = h_last.shape
     tpp = model.model.tpp
+    membership = set_membership.t().double()
+    h_last = torch.nan_to_num(h_last.float(), nan=0.0, posinf=0.0, neginf=0.0)
 
-    diag: dict[str, float] = {"B": float(B), "fallback": 0.0}
-    if B == 0:
-        return torch.zeros((0, set_membership.shape[0]), dtype=torch.float32, device=device), diag
+    gap = gap_to_landmark_days.double().clamp(min=1.0)
+    alpha = torch.linspace(0.0, 1.0, n_grid, device=h_last.device, dtype=torch.float64)
+    log_grid = gap.log().unsqueeze(-1) + alpha * ((gap + float(horizon_days)) / gap).log().unsqueeze(-1)
 
-    # The transformer can produce NaN h_last on eval inputs when training
-    # has destabilized the model (e.g., aux losses + window-policy shift
-    # blow up Adam moments → catastrophic weight updates → NaN forward).
-    # When that happens, the old code's nan_to_num inside the hazard
-    # pipeline gave the false impression of a working eval — it sanitized
-    # log_sigma/mu/log_w on the time side but propagated NaN through the
-    # mark side, where everything saturated at the lower clamp and produced
-    # a bit-identical-but-meaningless result. Detect NaN here, log how bad
-    # it is, and replace with zeros so downstream computations don't poison
-    # the rest of the batch. The C-index won't be useful in this regime
-    # but at least the eval surfaces "model is broken" rather than freezing
-    # at a deceptively stable number.
-    nan_h_frac = float(torch.isnan(h_last).float().mean().item())
-    diag["h_last_nan_frac"] = nan_h_frac
-    if nan_h_frac > 0.0:
-        h_last = torch.nan_to_num(h_last, nan=0.0, posinf=0.0, neginf=0.0)
+    log_w, mu, log_sigma = (p.double().unsqueeze(1) for p in tpp.time_params(h_last))
+    z = (log_grid.unsqueeze(-1) - mu) * (-log_sigma).exp()
+    log_surv = torch.logsumexp(log_w + torch.special.log_ndtr(-z), dim=-1)
+    d_hazard = -torch.diff(log_surv, dim=-1).clamp(max=0.0)
 
-    # All hazard arithmetic in fp64 — the bf16/fp32 underflow that fed the
-    # original saturation trap doesn't happen here.
-    h_last_d = h_last.double()
-    gap_d = gap_to_landmark_days.double()
+    h_grid = h_last.unsqueeze(1).expand(B, n_grid, D).reshape(B * n_grid, D)
+    mark_p = tpp.mark_log_probs(h_grid, log_grid.exp().reshape(-1).float()).index_select(-1, flat_atoms_t)
+    set_p = (mark_p.view(B, n_grid, -1).double().exp()) @ membership
 
-    grid_low = gap_d.clamp(min=1.0)
-    grid_high = grid_low + float(horizon_days)
-    log_lo = grid_low.log().unsqueeze(-1)
-    log_hi = grid_high.log().unsqueeze(-1)
-    alpha = torch.linspace(0.0, 1.0, n_grid, device=device, dtype=torch.float64).unsqueeze(0)
-    log_grid = log_lo + alpha * (log_hi - log_lo)
-    grid = log_grid.exp()
-
-    log_w_f, mu_f, log_sigma_f = tpp.time_params(h_last.float())
-    log_w = log_w_f.double()
-    mu = mu_f.double()
-    log_sigma = log_sigma_f.double()
-    # The model's own time_params already clamps log_sigma ∈ [-5, 5]; no
-    # further clamping here. Only sanitize true NaN/Inf so logsumexp can
-    # proceed without poisoning the batch.
-    log_sigma = torch.nan_to_num(log_sigma, nan=0.0, posinf=5.0, neginf=-5.0)
-    mu = torch.nan_to_num(mu, nan=0.0, posinf=50.0, neginf=-50.0)
-    log_w = torch.nan_to_num(log_w, nan=-50.0, posinf=0.0, neginf=-100.0)
-
-    diag["log_sigma_min"] = float(log_sigma.min().item())
-    diag["log_sigma_max"] = float(log_sigma.max().item())
-    diag["mu_abs_max"] = float(mu.abs().max().item())
-    diag["h_last_norm_mean"] = float(h_last_d.norm(dim=-1).mean().item())
-
-    inv_sigma = (-log_sigma).exp()
-    log_dt = log_grid.unsqueeze(-1)
-    log_w_b = log_w.unsqueeze(1)
-    mu_b = mu.unsqueeze(1)
-    log_sigma_b = log_sigma.unsqueeze(1)
-    inv_sigma_b = inv_sigma.unsqueeze(1)
-    z = (log_dt - mu_b) * inv_sigma_b
-    log_pdf = -log_dt - log_sigma_b - 0.5 * math.log(2 * math.pi) - 0.5 * z.pow(2)
-    log_surv_per_mix = _log_ndtr(-z)
-    log_p_time = torch.logsumexp(log_w_b + log_pdf, dim=-1)
-    log_surv = torch.logsumexp(log_w_b + log_surv_per_mix, dim=-1)
-    # Don't clamp log_surv to a tight floor — let fp64 carry the value.
-    log_hazard_total_raw = log_p_time - log_surv
-    diag["log_hazard_min"] = float(log_hazard_total_raw.min().item())
-    diag["log_hazard_max"] = float(log_hazard_total_raw.max().item())
-    diag["log_hazard_nan_frac"] = float(torch.isnan(log_hazard_total_raw).float().mean().item())
-    # ±200 in log-space → exp = [7e-87, 7e86]. fp64 normal range is ±1e308,
-    # so this is well clear of subnormals. Catches NaN/Inf only.
-    log_hazard_total = torch.nan_to_num(
-        log_hazard_total_raw, nan=-200.0, posinf=200.0, neginf=-200.0,
-    ).clamp(min=-200.0, max=200.0)
-    diag["log_hazard_floor_frac"] = float((log_hazard_total <= -199.0).float().mean().item())
-
-    G = grid.shape[1]
-    h_expanded = h_last.unsqueeze(1).expand(B, G, D).reshape(B * G, D)
-    dt_expanded = grid.reshape(B * G).float()
-    mark_lp_f = tpp.mark_log_probs(h_expanded.float(), dt_expanded)
-    # Index *before* the fp64 cast — the full mark logits over the whole
-    # vocab (V≈42k) at fp64 is ~128MB per batch and we only need ~5k
-    # disease atoms. Index in fp32, then cast the small result. Sanitize
-    # NaN before the cast — the mark head can produce NaN if h_last had
-    # NaN before our entry-point clean (a few entries can slip through
-    # the float→nan_to_num replacement) or if mark_features overflows;
-    # either way, log-softmax of NaN propagates as NaN, then index→NaN,
-    # then log_lambda saturates to the floor with no model signal.
-    diag["mark_lp_nan_frac"] = float(torch.isnan(mark_lp_f).float().mean().item())
-    mark_lp_f = torch.nan_to_num(mark_lp_f, nan=-50.0, posinf=0.0, neginf=-50.0)
-    log_mark_flat = mark_lp_f.index_select(-1, flat_atoms_t).view(B, G, -1).double()
-
-    log_lambda_per_atom = log_hazard_total.unsqueeze(-1) + log_mark_flat
-    log_lambda_per_atom = torch.nan_to_num(
-        log_lambda_per_atom, nan=-200.0, posinf=200.0, neginf=-200.0,
-    ).clamp(min=-200.0, max=200.0)
-    diag["log_lambda_floor_frac"] = float((log_lambda_per_atom <= -199.0).float().mean().item())
-
-    lambda_per_atom = log_lambda_per_atom.exp()
-    dgrid = torch.diff(grid, dim=-1)
-    dgrid_unsq = dgrid.unsqueeze(-1)
-    avg = 0.5 * (lambda_per_atom[:, :-1] + lambda_per_atom[:, 1:])
-    cum_hazard_per_atom = (avg * dgrid_unsq).sum(dim=1).clamp(min=0.0)
-
-    hazard_total = log_hazard_total.exp()
-    cum_hazard_total = (
-        0.5 * (hazard_total[:, :-1] + hazard_total[:, 1:]) * dgrid
-    ).sum(dim=1).clamp(min=1e-300)
-
-    cum_hazard_set = cum_hazard_per_atom @ set_membership.t().double()
-    score_per_set = cum_hazard_set / cum_hazard_total.sqrt().unsqueeze(-1)
-    score_per_set = torch.nan_to_num(score_per_set, nan=0.0, posinf=1e8, neginf=0.0)
-    diag["score_std"] = float(score_per_set.std().item())
-    diag["score_mean"] = float(score_per_set.mean().item())
-
-    # Fallback: trigger if EITHER (a) score variance collapsed (the
-    # hazard pipeline degenerated into a constant) OR (b) the hazard
-    # clamp fired for >50% of the (B, G) grid (the TPP integral is in
-    # the saturated regime and any apparent variance comes from grid
-    # arithmetic / gap_days noise, not from the model). Without (b)
-    # we'd miss the case where TPP collapse produces scores that vary
-    # by subject (via gap_days) but the ranking is still
-    # weight-invariant — exactly the 0.4757 stuck-mean symptom.
-    if diag["score_std"] < 1e-12 or diag["log_hazard_floor_frac"] > 0.5:
-        landmark_dt = gap_to_landmark_days.clamp(min=1.0).float()
-        landmark_mark_lp = tpp.mark_log_probs(h_last.float(), landmark_dt)
-        # Same NaN guard as the primary path. Without this, a NaN h_last
-        # poisons the fallback too and produces zero-score everywhere
-        # (the C-index collapses to 0.5 across all diseases).
-        landmark_mark_lp = torch.nan_to_num(landmark_mark_lp, nan=-50.0, posinf=0.0, neginf=-50.0)
-        landmark_mark_p = landmark_mark_lp.exp().double()
-        landmark_per_atom = landmark_mark_p.index_select(-1, flat_atoms_t)
-        score_per_set = landmark_per_atom @ set_membership.t().double()
-        score_per_set = torch.nan_to_num(score_per_set, nan=0.0, posinf=1e8, neginf=0.0)
-        diag["fallback"] = 1.0
-        diag["score_std"] = float(score_per_set.std().item())
-        diag["score_mean"] = float(score_per_set.mean().item())
-
-    return score_per_set.float(), diag
+    cum_hazard_set = (0.5 * (set_p[:, :-1] + set_p[:, 1:]) * d_hazard.unsqueeze(-1)).sum(dim=1)
+    cum_hazard_total = d_hazard.sum(dim=-1)
+    score = cum_hazard_set / cum_hazard_total.clamp(min=1e-300).sqrt().unsqueeze(-1)
+    return score, set_p[:, 0], cum_hazard_total
 
 
 def _harrell_cindex(risks: np.ndarray, time_to_event: np.ndarray, observed: np.ndarray) -> tuple[float, int]:
@@ -1006,16 +873,11 @@ def _score_risks(
     flat_atoms_t = torch.from_numpy(cohort.flat_atoms).to(device)
     set_membership_t = torch.from_numpy(cohort.set_membership).to(device)
     all_risks = np.zeros((len(cohort.subjects), len(cohort.disease_names)), dtype=np.float64)
+    landmark_p = np.zeros_like(all_risks)
+    cum_hazard = np.zeros(len(cohort.subjects), dtype=np.float64)
     cursor = 0
     use_autocast = autocast_dtype is not None and device.type == "cuda"
-    # Saturation telemetry — accumulated across batches and reported once at
-    # eval end so the user can immediately see when the TPP has collapsed and
-    # the fallback path was needed. Without this, the eval looks fine
-    # (numbers come out) but is silently weight-invariant.
-    diag_accum: dict[str, list[float]] = {}
-    fallback_batches = 0
-    total_subjects = 0
-    h_last_signature: list[float] = []
+    nonfinite_hidden = 0
     with torch.no_grad():
         for batch_idx, batch in enumerate(cohort.loader):
             batch_on_device = {
@@ -1042,52 +904,31 @@ def _score_risks(
             last_idx = (lengths - 1).view(-1, 1, 1).expand(-1, 1, hidden.shape[-1])
             h_last = hidden.gather(1, last_idx).squeeze(1)
             n_b = h_last.shape[0]
-            if batch_idx == 0:
-                # Fingerprint the first batch's hidden state so callers can
-                # tell if the transformer forward is producing different
-                # outputs across evals (weight-sensitive) or not.
-                h_last_signature.append(float(h_last.detach().float().sum().item()))
-                h_last_signature.append(float(h_last.detach().float().norm().item()))
+            nonfinite_hidden += int((~torch.isfinite(h_last)).any(dim=-1).sum().item())
             gap_b = torch.from_numpy(cohort.gaps_days[cursor : cursor + n_b].astype(np.float32)).to(device)
-            risk, diag = _compute_disease_risks(
+            score, mark_p, hazard = _compute_disease_risks(
                 model, h_last, gap_b, flat_atoms_t, set_membership_t, HORIZON_DAYS, N_QUAD_POINTS
             )
-            all_risks[cursor : cursor + n_b] = risk.float().cpu().numpy()
+            rows = slice(cursor, cursor + n_b)
+            all_risks[rows] = score.cpu().numpy()
+            landmark_p[rows] = mark_p.cpu().numpy()
+            cum_hazard[rows] = hazard.cpu().numpy()
             cursor += n_b
-            total_subjects += int(diag.get("B", n_b))
-            if diag.get("fallback", 0.0) > 0.0:
-                fallback_batches += 1
-            for key, value in diag.items():
-                diag_accum.setdefault(key, []).append(float(value))
             if progress_every and batch_idx % progress_every == 0:
                 print(f"  scored {cursor:,}/{len(cohort.subjects):,} subjects")
-    # Eval-time saturation summary. Surfaces silent weight-invariance —
-    # if log_hazard_floor_frac or log_lambda_floor_frac trends above 0.1
-    # or fallback_batches > 0, the TPP head has collapsed and risk
-    # scoring fell back to the mark-marginal path.
-    def _summary(key: str) -> str:
-        values = diag_accum.get(key, [])
-        if not values:
-            return "n/a"
-        arr = np.asarray(values, dtype=np.float64)
-        return f"min={arr.min():.3g} mean={arr.mean():.3g} max={arr.max():.3g}"
-    sig_str = (
-        f"h_last[0].sum={h_last_signature[0]:.6e} h_last[0].norm={h_last_signature[1]:.6e}"
-        if len(h_last_signature) >= 2 else "h_last[0]=n/a"
-    )
+    # A collapsed time head predicts no events at all, and the score then ranks
+    # by rounding noise. Switch every subject at once: the two scores are on
+    # different scales, so mixing them inside one cohort would corrupt the
+    # C-index.
+    collapsed_frac = float((cum_hazard < 1e-30).mean())
+    use_fallback = collapsed_frac > 0.5
     print(
-        f"[cindex-saturation] batches={len(diag_accum.get('B', []))} "
-        f"subjects={total_subjects} fallback_batches={fallback_batches} "
-        f"{sig_str} | "
-        f"h_last_nan_frac[{_summary('h_last_nan_frac')}] "
-        f"mark_lp_nan_frac[{_summary('mark_lp_nan_frac')}] "
-        f"log_sigma_min[{_summary('log_sigma_min')}] log_sigma_max[{_summary('log_sigma_max')}] "
-        f"|mu|_max[{_summary('mu_abs_max')}] "
-        f"log_hazard[{_summary('log_hazard_min')}→{_summary('log_hazard_max')}] "
-        f"hazard_floor_frac[{_summary('log_hazard_floor_frac')}] "
-        f"lambda_floor_frac[{_summary('log_lambda_floor_frac')}] "
-        f"score_std[{_summary('score_std')}]"
+        f"[cindex] subjects={cursor:,} nonfinite_hidden={nonfinite_hidden} "
+        f"cum_hazard median={np.median(cum_hazard):.3g} collapsed_frac={collapsed_frac:.3g} "
+        f"score={'mark probability at landmark (time head collapsed)' if use_fallback else 'hazard'}"
     )
+    if use_fallback:
+        return landmark_p
     return all_risks
 
 
@@ -1100,46 +941,22 @@ def run_cindex(
     bootstrap_resamples: int = DEFAULT_BOOTSTRAP_RESAMPLES,
     rng_seed: int = 0,
     progress_every: int = 0,
+    all_risks: np.ndarray | None = None,
 ) -> dict[str, dict[str, object]]:
     """Score risks under the current model + compute Harrell's C per disease.
 
     Eligibility per disease = ~prior_case AND sex_eligible. Bootstrap CIs are
     computed only when `bootstrap_resamples > 0` (off by default; CLI sets
-    it to 500, in-loop training keeps it at 0 to bound per-eval cost).
+    it to 500, in-loop training keeps it at 0 to bound per-eval cost). Pass
+    ``all_risks`` to reuse scores that :func:`_score_risks` already produced.
     """
-    was_training = model.training
-    model.eval()
-    # Diagnostic: fingerprint a few key parameters + first-batch outputs so we
-    # can tell, when two consecutive evals come back bit-identical, whether
-    # the cause is (a) frozen params, (b) frozen forward outputs, or (c)
-    # frozen risk scores. If embed_sum changes but h_last_sum doesn't, the
-    # transformer is somehow not seeing the updated embed. If h_last_sum
-    # changes but risk_sum doesn't, _compute_disease_risks is caching.
-    with torch.no_grad():
-        inner = model.model if hasattr(model, "model") else model
-        embed_sum = float(inner.embed.embedding.weight.detach().float().sum().item())
-        if hasattr(inner.embed, "ancestor_embedding"):
-            anc_sum = float(inner.embed.ancestor_embedding.weight.detach().float().sum().item())
-        else:
-            anc_sum = 0.0
-        tpp_proj_sum = float(inner.tpp.time_proj.weight.detach().float().sum().item())
-        print(
-            f"[cindex-debug] param fingerprint: "
-            f"embed.sum={embed_sum:.6e} anc.sum={anc_sum:.6e} tpp.time_proj.sum={tpp_proj_sum:.6e} "
-            f"training_mode={was_training}"
-        )
-    try:
-        all_risks = _score_risks(model, cohort, device, autocast_dtype, progress_every)
-    finally:
-        if was_training:
-            model.train()
-    # Fingerprint the resulting risks too — these are what the C-index sees.
-    print(
-        f"[cindex-debug] risk fingerprint: "
-        f"all_risks.sum={float(all_risks.sum()):.6e} "
-        f"all_risks[0,0]={float(all_risks[0, 0]):.6e} "
-        f"all_risks[-1,-1]={float(all_risks[-1, -1]):.6e}"
-    )
+    if all_risks is None:
+        was_training = model.training
+        model.eval()
+        try:
+            all_risks = _score_risks(model, cohort, device, autocast_dtype, progress_every)
+        finally:
+            model.train(was_training)
 
     rng = np.random.default_rng(rng_seed)
     results: dict[str, dict[str, object]] = {}
@@ -1242,11 +1059,14 @@ def main(argv: list[str] | None = None) -> None:
     )
 
     setup.start_unit("score cumulative incidence (mark-specific hazard)", f"batch_size={EVAL_BATCH_SIZE} grid={N_QUAD_POINTS}")
+    all_risks = _score_risks(
+        model, cohort, device, autocast_dtype, progress_every=max(1, len(cohort.loader) // 40)
+    )
     results = run_cindex(
         model, cohort,
         device=device, autocast_dtype=autocast_dtype,
         bootstrap_resamples=500,
-        progress_every=max(1, len(cohort.loader) // 40),
+        all_risks=all_risks,
     )
     setup.finish_unit("score cumulative incidence (mark-specific hazard)", f"subjects_scored={len(cohort.subjects):,}")
 
@@ -1318,7 +1138,6 @@ def main(argv: list[str] | None = None) -> None:
         "summary": summary,
     }, indent=2))
     out_npz = runs_dir / "cindex_arrays.npz"
-    all_risks = _score_risks(model, cohort, device, autocast_dtype, progress_every=0)
     np.savez_compressed(
         out_npz,
         disease_names=np.asarray(cohort.disease_names),
