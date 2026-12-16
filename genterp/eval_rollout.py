@@ -9,8 +9,9 @@ fixed for ten years. This module lets the model simulate instead:
      The first Δt is conditioned on exceeding the gap between the last
      recorded event and the landmark, which is known to be event-free.
   3. A chain is "finished" once its cumulative simulated Δt exceeds the
-     horizon. Risk-per-disease is the fraction of chains that hit the
-     disease's atom set within the horizon.
+     horizon. The risk of a disease is the fraction of chains that become a
+     case within the horizon, by the rule for real cases: two events of the
+     disease at least 30 days apart.
 
 A chain also stops after ``max_steps`` events. For subjects with many events
 per year that happens long before the horizon, so the share of chains cut
@@ -35,6 +36,7 @@ from genterp.data import collate
 from genterp.decode import decode_init, decode_step
 from genterp.eval_cindex import (
     BOOTSTRAP_RESAMPLES,
+    CASE_GAP_DAYS,
     CindexCohort,
     cindex_by_disease,
     disease_table,
@@ -106,7 +108,10 @@ def _rollout_subject_batch(
     # (n_horizons, BC): per-chain absolute age at each horizon boundary.
     horizon_ages = landmark_age.unsqueeze(0) + offsets.unsqueeze(1)
 
-    disease_hit = torch.zeros(n_horizons, BC, n_diseases, dtype=torch.bool, device=device)
+    # By chain and disease: the age at the first event, and at the one that confirms the case.
+    never = torch.tensor(float("inf"), device=device)
+    first_age = never.expand(BC, n_diseases)
+    case_age = first_age
     finished = torch.zeros(BC, dtype=torch.bool, device=device)
     current_age = last_event_age.clone()
 
@@ -125,23 +130,19 @@ def _rollout_subject_batch(
         # A chain past the longest horizon stops.
         in_max_horizon = alive & (new_age <= max_horizon_age)
 
-        after_landmark = new_age >= landmark_age
-        # (n_horizons, BC): does the event fall inside each horizon's window?
-        in_horizon_h = (
-            in_max_horizon.unsqueeze(0)
-            & after_landmark.unsqueeze(0)
-            & (new_age.unsqueeze(0) <= horizon_ages)
-        )
-
-        event_hits = atom_to_disease[mark]  # (BC, n_diseases); in_horizon_h leaves out dead chains
-        disease_hit = disease_hit | (event_hits.unsqueeze(0) & in_horizon_h.unsqueeze(-1))
+        counts = in_max_horizon & (new_age >= landmark_age)
+        hit_age = torch.where(atom_to_disease[mark] & counts.unsqueeze(1), new_age.unsqueeze(1), never)
+        first_age = torch.minimum(first_age, hit_age)
+        confirmed = hit_age - first_age >= CASE_GAP_DAYS
+        case_age = torch.minimum(case_age, torch.where(confirmed, hit_age, never))
 
         with runtime.autocast():
             h_last = decode_step(inner, cache, mark, new_age, advance_mask=in_max_horizon)
         current_age = torch.where(in_max_horizon, new_age, current_age)
         finished = finished | (new_age > max_horizon_age)
 
-    risk = disease_hit.view(n_horizons, B, n_chains, n_diseases).float().mean(dim=2)
+    is_case = case_age.unsqueeze(0) <= horizon_ages.unsqueeze(-1)
+    risk = is_case.view(n_horizons, B, n_chains, n_diseases).float().mean(dim=2)
     unfinished = (~finished).view(B, n_chains).float().mean(dim=1)
     return risk.transpose(0, 1), unfinished
 

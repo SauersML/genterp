@@ -15,10 +15,15 @@ than training trained, which would be the worst possible kind of bug.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
 import torch
 
 from genterp import Genterp
 from genterp.decode import decode_init, decode_step
+from genterp.eval_rollout import _rollout_subject_batch
 from tests._factories import CPU, make_batch, tiny_config
 
 
@@ -147,115 +152,54 @@ def test_decode_step_matches_forward_with_variable_length_batch():
     torch.testing.assert_close(h_step, h_forward, rtol=1e-4, atol=1e-4)
 
 
-def test_rollout_multi_horizon_snapshot_is_cumulative():
-    """Each chain's per-horizon disease_hit must be cumulative: a hit at age
-    H1 < H2 < H3 should be counted at all three horizon snapshots, not just
-    the one closest in age. Catches an off-by-one in the horizon-mask logic.
-    """
-    from genterp.eval_rollout import _rollout_subject_batch
-
-    torch.manual_seed(3)
+@pytest.mark.parametrize(
+    ("ages", "expected"),
+    [
+        # Days after the last event; the landmark is at 10 and the horizons end at 40 and 110.
+        ([15.0, 20.0, 50.0], [0.0, 1.0]),  # confirmed at 50, 35 days after the first
+        ([15.0, 44.0], [0.0, 0.0]),  # 29 days apart
+        ([11.0, 41.5, 60.0], [0.0, 1.0]),  # confirmed after the first horizon
+        ([11.0, 38.0, 41.0], [0.0, 1.0]),  # the gap counts from the first event, not the last
+        ([5.0, 36.0], [0.0, 0.0]),  # the first one is before the landmark
+        ([30.0, 111.0], [0.0, 0.0]),  # confirmed after the last horizon
+        ([11.0, 41.0 - 1 / 128], [0.0, 0.0]),  # just under 30 days
+        ([10.0, 40.0], [1.0, 1.0]),  # exactly at every limit
+    ],
+)
+def test_rollout_counts_cases_by_the_rule_for_real_ones(ages, expected):
     cfg = tiny_config()
-    model_inner = Genterp(cfg).eval()
-
-    # Mock the outer model the way GenterpForCausalLM wraps it.
-    class _Wrapper:
-        def __init__(self, inner):
-            self.model = inner
-            self.training = False
-
-        def eval(self):
-            self.training = False
-            return self
-    model = _Wrapper(model_inner)
-
-    # Build a 1-subject batch with deterministic prefix.
-    batch = _batch_with_length(n_atoms=cfg.n_atoms, seed=7)
-    B = int(batch["event_atoms"].shape[0])
-    # Single disease covering the model's last few atoms.
-    disease_atoms = {1, 2, 3}
-    n_diseases = 1
-
-    # Build atom_to_disease directly (avoid needing a full cohort).
-    atom_to_disease = torch.zeros(cfg.n_atoms, n_diseases, dtype=torch.bool)
-    for a in disease_atoms:
-        atom_to_disease[a, 0] = True
-
-    # Cap a single subject so n_chains×B stays small.
-    one_subject_batch = {k: (v[:1] if torch.is_tensor(v) and v.ndim >= 1 and v.shape[0] >= 1 else v) for k, v in batch.items()}
-    last_age = one_subject_batch["event_ages"].gather(
-        1, (one_subject_batch["length"].clamp(min=1) - 1).view(-1, 1)
-    ).squeeze(1)
-    one_subject_batch["landmark_age"] = last_age + 1.0
-    horizon_offsets = (365.25, 5 * 365.25, 10 * 365.25)
-
-    risk, _unfinished = _rollout_subject_batch(
-        model, one_subject_batch,
-        n_chains=4, max_steps=20,
-        horizon_offsets_days=horizon_offsets,
-        atom_to_disease=atom_to_disease,
-        runtime=CPU,
-    )
-    # Shape: (B, n_horizons, n_diseases)
-    assert risk.shape == (1, 3, 1)
-    # Cumulative: longer horizons can only have ≥ risk than shorter ones.
-    risks_per_horizon = risk[0, :, 0].cpu().tolist()
-    for short, longer in zip(risks_per_horizon[:-1], risks_per_horizon[1:], strict=True):
-        assert longer >= short - 1e-6, (
-            f"risk at longer horizon must be ≥ shorter (got {risks_per_horizon})"
-        )
-    _ = B  # silence
-
-
-def test_rollout_counts_hits_from_landmark_not_last_prefix_event():
-    from genterp.eval_rollout import _rollout_subject_batch
-
-    torch.manual_seed(13)
-    cfg = tiny_config()
-    model_inner = Genterp(cfg).eval()
-
-    class _Wrapper:
-        def __init__(self, inner):
-            self.model = inner
-            self.training = False
-
-    model = _Wrapper(model_inner)
-    batch = _batch_with_length(n_atoms=cfg.n_atoms, seed=14)
-    one_subject_batch = {
-        k: (v[:1].clone() if torch.is_tensor(v) and v.ndim >= 1 and v.shape[0] >= 1 else v)
-        for k, v in batch.items()
-    }
-    last_age = one_subject_batch["event_ages"].gather(
-        1, (one_subject_batch["length"].clamp(min=1) - 1).view(-1, 1)
-    ).squeeze(1)
-    one_subject_batch["landmark_age"] = last_age + 10.0
+    inner = Genterp(cfg).eval()
+    batch = {k: v[:1].clone() for k, v in _batch_with_length(n_atoms=cfg.n_atoms, seed=14).items()}
+    batch["event_ages"] = batch["event_ages"].round()
+    last_age = batch["event_ages"][0, int(batch["length"][0]) - 1]
+    batch["landmark_age"] = last_age.view(1) + 10.0
 
     disease_atom = 3
     atom_to_disease = torch.zeros(cfg.n_atoms, 1, dtype=torch.bool)
-    atom_to_disease[disease_atom, 0] = True
-
+    atom_to_disease[disease_atom] = True
+    steps = iter(np.diff([0.0, *ages, 1000.0]))
     floors = []
 
     def sample(_hidden, generator=None, min_delta_t=None):
-        del generator
         floors.append(min_delta_t)
-        return torch.full((1,), 5.0), torch.full((1,), disease_atom, dtype=torch.long)
+        return torch.tensor([next(steps)], dtype=torch.float32), torch.tensor([disease_atom])
 
-    model_inner.tpp.sample = sample  # type: ignore[method-assign]
-    risk, _unfinished = _rollout_subject_batch(
-        model,
-        one_subject_batch,
+    inner.tpp.sample = sample  # type: ignore[method-assign]
+    risk, unfinished = _rollout_subject_batch(
+        SimpleNamespace(model=inner),
+        batch,
         n_chains=1,
-        max_steps=1,
-        horizon_offsets_days=(20.0,),
+        max_steps=len(ages) + 1,
+        horizon_offsets_days=(30.0, 100.0),
         atom_to_disease=atom_to_disease,
         runtime=CPU,
     )
 
-    assert risk.shape == (1, 1, 1)
-    assert risk[0, 0, 0].item() == 0.0
+    assert risk.tolist() == [[[expected[0]], [expected[1]]]]
+    assert unfinished.tolist() == [0.0]
     # The first draw is conditioned on the event-free gap up to the landmark.
-    torch.testing.assert_close(floors[0], torch.full((1,), 10.0), atol=1e-2, rtol=0)
+    assert floors[0].tolist() == [10.0]
+    assert all(floor is None for floor in floors[1:])
 
 
 def test_decode_step_respects_advance_mask():

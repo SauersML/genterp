@@ -16,6 +16,7 @@ from genterp.eval_cindex import (
     Disease,
     LandmarkDataset,
     SubjectIndex,
+    _at_risk,
     _build_outcome_table,
     _build_subject_index,
     cindex_by_disease,
@@ -129,6 +130,24 @@ def test_outcome_table():
     np.testing.assert_allclose(time_to_event, expected, rtol=1e-6)
 
 
+def test_a_disease_of_one_sex_is_scored_in_that_sex():
+    sex = np.repeat([0, 1, 2], [1000, 1000, 10])
+    has_it = np.zeros((sex.size, 4), dtype=bool)
+    has_it[:200, 0] = True  # women, and one man
+    has_it[1000, 0] = True
+    has_it[1000:1200, 1] = True  # men only
+    has_it[:200, 2] = has_it[1000:1020, 2] = True  # ten times as common in women
+    has_it[:20, 3] = True  # women only, but too few to tell
+    prior_case = has_it & (np.arange(sex.size) % 2 == 0)[:, None]
+
+    at_risk = _at_risk(sex, has_it & ~prior_case, prior_case)
+
+    assert not (at_risk & prior_case).any()
+    scored = [[bool(at_risk[sex == code, d].any()) for code in (0, 1, 2)] for d in range(4)]
+    assert scored == [[True, False, False], [False, True, False], [True] * 3, [True] * 3]
+    assert at_risk[:, 0].sum() == 900
+
+
 def test_cindex_counts_only_events_within_each_horizon():
     years = np.array([1.0, 2.0, 6.0, 10.0, 0.5])
     risks = np.array([5.0, 4.0, 3.0, 1.0, 0.0])
@@ -137,6 +156,7 @@ def test_cindex_counts_only_events_within_each_horizon():
         time_to_event=(years * YEAR)[:, None],
         observed=np.array([[True], [True], [True], [False], [True]]),
         prior_case=np.array([[False], [False], [False], [False], [True]]),
+        at_risk=np.array([[True], [True], [True], [True], [False]]),
     )
 
     result = cindex_by_disease(cohort, np.stack([risks, -risks], axis=1)[:, :, None], (3.0, 10.0))["A"]

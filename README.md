@@ -55,7 +55,8 @@ uv run python -m genterp.eval_rollout
 
 `genterp.eval_cindex` places a landmark in each test subject's record, scores
 disease risk over the following window and reports Harrell's C for people who
-had not had the disease by the landmark. The score is a ranking, not a
+had not had the disease by the landmark. A disease that hardly occurs in one sex
+is scored among people of the other sex only. The score is a ranking, not a
 calibrated probability. `genterp.eval_rollout` estimates the same risks by
 simulating futures.
 
@@ -64,8 +65,6 @@ Known limits:
 - The landmark needs enough follow-up after it, so people who leave the data
   early are not evaluated.
 - The C-index score freezes the history at the landmark.
-- Diseases of one sex are scored over everybody, which makes them look easier to
-  predict than they are.
 - Codes recorded at the same instant are not modelled jointly.
 
 ## Develop

@@ -7,7 +7,9 @@ five years before it, and one year of follow-up after it.
 
 A disease is a SNOMED concept with all its descendants in the cohort. A case has
 two events of it after the landmark, at least 30 days apart (the phecode rule).
-Whoever had one before the landmark is left out for that disease.
+Whoever had one before the landmark is left out for that disease. A disease
+that hardly occurs in one sex is scored among people of the other sex only:
+telling women from men is no prediction of prostate cancer.
 
 The score is built from the marked TPP:
 
@@ -64,6 +66,7 @@ MIN_FOLLOWUP_DAYS = 365.25
 MAX_GAP_DAYS = 5.0 * 365.25
 MIN_PRE_LANDMARK_HISTORY_DAYS = 180.0
 CASE_GAP_DAYS = 30.0
+ONE_SEX_RATE_RATIO = 0.05  # A sex with a lower share of the other sex's rate is not at risk.
 MIN_EVENTS_FOR_C_SUMMARY = 30            # mean-C ignores diseases below this
 DEFAULT_SWEEP_TOP_N = 50
 BOOTSTRAP_RESAMPLES = 500
@@ -262,6 +265,19 @@ def _build_outcome_table(
     return time_to_event, observed, prior_case
 
 
+def _at_risk(sex: np.ndarray, observed: np.ndarray, prior_case: np.ndarray) -> np.ndarray:
+    """Who is scored for which disease: no event before the landmark, and a sex that gets the disease.
+
+    With fewer than ``MIN_EVENTS_FOR_C_SUMMARY`` people who have the disease, a
+    difference between the sexes can be chance, and both are scored.
+    """
+    has_it = observed | prior_case
+    rates = np.stack([has_it[sex == code].sum(axis=0) / max(1, (sex == code).sum()) for code in (0, 1)])
+    gets_it = (rates >= ONE_SEX_RATE_RATIO * rates.max(axis=0)) | (has_it.sum(axis=0) < MIN_EVENTS_FOR_C_SUMMARY)
+    # Code 2, sex not known, counts only for the diseases of both sexes.
+    return ~prior_case & np.vstack([gets_it, gets_it.all(axis=0)])[sex]
+
+
 def _compute_disease_risks(
     model: torch.nn.Module,
     h_last: torch.Tensor,
@@ -328,6 +344,7 @@ class CindexCohort:
     time_to_event: np.ndarray
     observed: np.ndarray
     prior_case: np.ndarray
+    at_risk: np.ndarray
 
     def landmark_summary(self) -> dict[str, float]:
         years = np.asarray([s.landmark_age_days / 365.25 for s in self.subjects], dtype=np.float64)
@@ -366,7 +383,8 @@ def prepare_cindex_cohort(
     loader = DataLoader(
         dataset, batch_size=EVAL_BATCH_SIZE, num_workers=DATALOADER_WORKERS, pin_memory=pin_memory, collate_fn=collate
     )
-    return CindexCohort(subjects, diseases, dataset, loader, time_to_event, observed, prior_case)
+    at_risk = _at_risk(np.asarray([s.sex for s in subjects]), observed, prior_case)
+    return CindexCohort(subjects, diseases, dataset, loader, time_to_event, observed, prior_case, at_risk)
 
 
 @torch.no_grad()
@@ -437,7 +455,7 @@ def cindex_by_disease(
     horizon_years: tuple[float, ...] = (HORIZON_YEARS,),
     bootstrap_resamples: int = 0,
 ) -> dict[str, dict[str, object]]:
-    """Harrell's C per disease, among the subjects who did not have it before the landmark.
+    """Harrell's C per disease, among the subjects at risk of it.
 
     ``risks`` has shape (subjects, horizons, diseases). The top-level numbers of a
     disease are those of the longest horizon. With ``bootstrap_resamples`` each C
@@ -446,7 +464,7 @@ def cindex_by_disease(
     rng = np.random.default_rng(0)
     results: dict[str, dict[str, object]] = {}
     for d, disease in enumerate(cohort.diseases):
-        eligible = ~cohort.prior_case[:, d]
+        eligible = cohort.at_risk[:, d]
         n_eligible = int(eligible.sum())
         per_horizon = []
         for h, years in enumerate(horizon_years):
@@ -471,7 +489,7 @@ def cindex_by_disease(
             })
         results[disease.name] = {
             "n_eligible": n_eligible,
-            "prior_cases": len(eligible) - n_eligible,
+            "prior_cases": int(cohort.prior_case[:, d].sum()),
             **max(per_horizon, key=lambda row: row["horizon_years"]),
             "per_horizon": per_horizon,
         }
@@ -575,6 +593,7 @@ def main(argv: list[str] | None = None) -> None:
         time_to_event=cohort.time_to_event,
         observed=cohort.observed,
         prior_case=cohort.prior_case,
+        at_risk=cohort.at_risk,
         landmark_age_days=np.asarray([s.landmark_age_days for s in cohort.subjects], dtype=np.float64),
     )
     print(f"wrote {out_json} and {out_npz}")
