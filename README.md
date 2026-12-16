@@ -40,8 +40,16 @@ bash run.sh
 ```
 
 It updates the checkout, installs dependencies with `uv`, runs the ETL if its
-outputs are missing, trains, evaluates, and trains the transcoder. Read the
-script first: it stops earlier genterp processes and fast-forwards from `main`.
+outputs are missing, trains, and trains the transcoder. Read the script first:
+it stops earlier genterp processes and fast-forwards from `main`.
+
+During training, the loss and the C-index of a validation sample are logged.
+The test set is scored only by hand:
+
+```sh
+uv run python -m genterp.eval_cindex
+uv run python -m genterp.eval_rollout
+```
 
 ## Evaluation
 

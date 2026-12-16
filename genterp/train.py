@@ -21,6 +21,7 @@ import numpy as np
 import psutil
 import torch
 import transformers
+from accelerate.utils import gather_object
 from safetensors import safe_open
 from safetensors.torch import load_file
 from torch.utils.data import DataLoader, Dataset, Sampler, Subset
@@ -236,8 +237,8 @@ class GenterpTrainer(transformers.Trainer):
         # Loss components per step, which `log()` averages and clears.
         self._loss_accum_train: dict[str, list[torch.Tensor]] = {}
         self._loss_accum_eval: dict[str, list[torch.Tensor]] = {}
-        # Subject group -> (sum of mean losses, subjects), for the worst-group eval loss.
-        self._group_eval_accum: dict[str, tuple[float, float]] = {}
+        # Subject group -> mean loss of each subject, for the worst-group eval loss.
+        self._group_losses: dict[str, list[float]] = {}
         # Scored at every eval, so its curve is in trainer_state.json beside eval_loss.
         self._cindex_cohort = cindex_cohort
         # Else transformers multiplies the batch size by the number of GPUs, for DataParallel.
@@ -295,32 +296,35 @@ class GenterpTrainer(transformers.Trainer):
             if counts[i] <= 0:
                 continue
             mean_loss = float(sums[i] / counts[i])
-            for group_key in (
+            for group in (
                 {0: "sex_female", 1: "sex_male"}.get(sex, "sex_unknown"),
                 AGE_BANDS[bisect((18, 40, 65, 80), last_ages[i] / 365.25)],
                 EVENT_BANDS[bisect_left((64, 256, 1024, 3000), length)],
             ):
-                loss_sum, n = self._group_eval_accum.get(group_key, (0.0, 0.0))
-                self._group_eval_accum[group_key] = (loss_sum + mean_loss, n + 1.0)
+                self._group_losses.setdefault(group, []).append(mean_loss)
 
-    def _drain_group_eval(self, prefix: str = "eval_") -> dict[str, float]:
+    # Each process sees its own share of the subjects, so these two gather from all of them.
+
+    def _drain_group_eval(self) -> dict[str, float]:
+        groups: dict[str, list[float]] = {}
+        for part in gather_object([self._group_losses]):
+            for group, losses in part.items():
+                groups.setdefault(group, []).extend(losses)
+        self._group_losses = {}
         out: dict[str, float] = {}
-        for group_key, (loss_sum, n) in self._group_eval_accum.items():
-            out[f"{prefix}group_{group_key}_time_nll"] = loss_sum / n
-            out[f"{prefix}group_{group_key}_n"] = n
-        if out:
-            means = [loss_sum / n for loss_sum, n in self._group_eval_accum.values()]
-            out[f"{prefix}worst_group_time_nll"] = float(np.nanmax(means))
-        self._group_eval_accum.clear()
+        for group, losses in groups.items():
+            out[f"eval_group_{group}_time_nll"] = float(np.mean(losses))
+            out[f"eval_group_{group}_n"] = len(losses)
+        if groups:
+            out["eval_worst_group_time_nll"] = float(np.nanmax([np.mean(losses) for losses in groups.values()]))
         return out
 
     def _drain_loss_bucket(self, bucket: dict[str, list[torch.Tensor]], prefix: str = "") -> dict[str, float]:
-        out: dict[str, float] = {}
-        for key, values in bucket.items():
-            reducer = torch.max if key.endswith("_max") else torch.mean
-            out[f"{prefix}{key}"] = float(reducer(torch.stack(values)))
-        self._add_derived_metrics(out, prefix)
+        reducers = {key: np.max if key.endswith("_max") else np.mean for key in bucket}
+        parts = gather_object([{key: torch.stack(values).tolist() for key, values in bucket.items()}])
         bucket.clear()
+        out = {f"{prefix}{key}": float(reduce([part[key] for part in parts])) for key, reduce in reducers.items()}
+        self._add_derived_metrics(out, prefix)
         return out
 
     @staticmethod
@@ -342,7 +346,7 @@ class GenterpTrainer(transformers.Trainer):
         """Add the accumulated loss components to a train or eval log payload."""
         if any(k.startswith("eval_") for k in logs):
             logs.update(self._drain_loss_bucket(self._loss_accum_eval, prefix="eval_"))
-            logs.update(self._drain_group_eval(prefix="eval_"))
+            logs.update(self._drain_group_eval())
         else:
             logs.update(self._drain_loss_bucket(self._loss_accum_train))
         return super().log(logs, *args, **kwargs)

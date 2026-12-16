@@ -367,6 +367,24 @@ def test_an_evaluation_logs_its_loss_the_parts_and_the_groups(tmp_path: Path):
     assert logged["eval_worst_group_time_nll"] >= max(groups)
 
 
+def test_logged_losses_cover_the_subjects_of_every_process(tmp_path: Path, monkeypatch):
+    trainer = GenterpTrainer(model=torch.nn.Linear(1, 1), args=transformers.TrainingArguments(output_dir=str(tmp_path), use_cpu=True))
+    others = iter([{"time_nll": [3.0, 5.0], "value_nll_max": [2.0, 9.0]}, {"sex_male": [2.0, 3.0], "sex_female": [5.0]}])
+    monkeypatch.setattr("genterp.train.gather_object", lambda own: [*own, next(others)])
+
+    bucket = {"time_nll": [torch.tensor(1.0), torch.tensor(3.0)], "value_nll_max": [torch.tensor(3.0), torch.tensor(1.0)]}
+    assert trainer._drain_loss_bucket(bucket, "eval_") == {"eval_time_nll": 3.0, "eval_value_nll_max": 9.0}
+    trainer._group_losses = {"sex_male": [1.0]}
+    assert trainer._drain_group_eval() == {
+        "eval_group_sex_male_time_nll": 2.0,
+        "eval_group_sex_male_n": 3,
+        "eval_group_sex_female_time_nll": 5.0,
+        "eval_group_sex_female_n": 1,
+        "eval_worst_group_time_nll": 5.0,
+    }
+    assert not bucket and not trainer._group_losses
+
+
 def test_one_process_keeps_its_batch_size_beside_other_gpus(tmp_path: Path):
     args = transformers.TrainingArguments(output_dir=str(tmp_path), per_device_train_batch_size=3, use_cpu=True)
     args._n_gpu = 4  # What transformers finds on a machine with four.
