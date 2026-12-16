@@ -20,11 +20,11 @@ fake.QueryJobConfig = lambda query_parameters: query_parameters[0]
 fake.Client = lambda: types.SimpleNamespace(query=lambda sql, job_config: [{"concept_id": i, "concept_name": f"the name of {i}"} for i in job_config])
 import google.cloud; google.cloud.bigquery = fake; sys.modules["google.cloud.bigquery"] = fake
 os.environ["WORKSPACE_CDR"] = "p.d"
-(out / "figures").mkdir(); bad = 0
+(here / "figures").mkdir(); bad = 0
 for cell, home in (("clt_plot", run_home), ("cindex_plot", run_home), ("loss_plot", etl_home)):
     os.environ["HOME"] = str(home); shown = []
     def show():
-        for n in plt.get_fignums(): plt.figure(n).savefig(out / "figures" / f"{cell}-{len(shown)}.png", dpi=60); shown.append(n)
+        for n in plt.get_fignums(): plt.figure(n).savefig(here / "figures" / f"{cell}-{len(shown)}.png", dpi=60); shown.append(n)
         plt.close("all")
     plt.show = show
     print("=" * 30, cell)

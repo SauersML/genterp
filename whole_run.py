@@ -11,7 +11,7 @@ import genterp
 assert genterp.__file__.startswith(os.getcwd()), genterp.__file__
 step = sys.argv[1]
 if step == "ancestors":
-    import scripts.build_ancestors as b; b.main([])
+    import scripts.build_ancestors as b; b.main()
 elif step.startswith("train"):
     import genterp.train as t
     t.MAX_STEPS = int(sys.argv[2]); t.WARMUP_STEPS = 5; t.WSD_DECAY_STEPS = 10
@@ -43,11 +43,11 @@ elif step == "parts":
             for per_subject in (False, True):
                 for bag in (0.0, 0.3):
                     torch.manual_seed(seed)
-                    cfg = genterp.GenterpConfig(n_atoms=128, dim=32, n_heads=2, n_layers=3, n_static_blocks=1, k_static_summary=4, n_ancestor_rows=anc, n_ancestor_cols=3 if anc else 0, bag_loss_weight=bag, per_subject_loss_norm=per_subject, sampled_mark_negatives=16)
+                    cfg = genterp.GenterpConfig(n_atoms=128, dim=32, n_heads=2, n_layers=3, n_static_blocks=1, k_static_summary=4, n_ancestor_rows=anc, **({'n_ancestor_cols': 3 if anc else 0} if hasattr(genterp.GenterpConfig, 'n_ancestor_cols') else {}), bag_loss_weight=bag, per_subject_loss_norm=per_subject, sampled_mark_negatives=16)
                     model = genterp.Genterp(cfg)
                     model.value_mod.set_stats(torch.randn(128), torch.rand(128) + 0.5, torch.rand(128) < 0.5)
                     if anc:
-                        model.embed.set_ancestor_ids(torch.randint(0, anc + 1, (128, 3)))
+                        table = torch.randint(0, anc + 1, (128, 3)); model.embed.set_ancestors(table, torch.arange(anc)) if hasattr(model.embed, 'set_ancestors') else model.embed.set_ancestor_ids(table)
                         torch.nn.init.normal_(model.embed.ancestor_embedding.weight, std=0.1)
                     batch = make_batch(B=4, T=14, n_atoms=128, seed=seed)
                     if seed == 3: batch["event_pad"][1, 1:] = True; batch["censor_age"][2] = float("nan")
@@ -179,7 +179,9 @@ def everything(home):
         elif p.suffix == ".jsonl": x = [json.loads(line) for line in p.read_text().splitlines()]
         elif p.suffix == ".safetensors": x = load_file(p)
         elif p.suffix in (".pt", ".pth", ".bin"): x = torch.load(p, weights_only=False, map_location="cpu")
-        elif p.suffix == ".npz": x = dict(np.load(p, allow_pickle=True))
+        elif p.suffix == ".npz":
+            x = dict(np.load(p, allow_pickle=True))
+            if "node_to_cid" in x: x["ancestor_concepts"] = x.pop("node_to_cid")
         else: x = hashlib.sha256(p.read_bytes()).hexdigest()
         found.update({f"{name} {k}": v for k, v in flat(tidy(x, home)).items()})
     return found
@@ -208,16 +210,6 @@ def go(side, root, out):
 
 old_root, new_root, out = (Path(a).resolve() for a in sys.argv[1:4])
 print("BEGIN")
-# Both must evaluate the saved model, or there is nothing to compare: the old code gets the new way of loading.
-with (old_root / "genterp" / "train.py").open("a") as f: f.write("""
-
-def _load_as_saved(cls, path):
-    from safetensors.torch import load_file
-    model = cls(GenterpHFConfig.from_pretrained(path))
-    model.load_state_dict(load_file(Path(path) / "model.safetensors"), strict=False)
-    return model.eval()
-GenterpForCausalLM.from_pretrained = classmethod(_load_as_saved)
-""")
 old, again, new = go("old", old_root, out), go("again", old_root, out), go("new", new_root, out)
 unsteady = {k for k in old.keys() | again.keys() if old.get(k) != again.get(k)}
 from collections import Counter
@@ -237,12 +229,6 @@ for k in bad[:60]: print("DIFFERENT", k, "|", str(old.get(k))[:120], "|", str(ne
 print("values per file:", dict(Counter(k.split(" ")[0].split("/")[-1] for k in old).most_common(40)))
 for k, v in old.items():
     if "cindex_mean" in k or "resuming" in k or "skipped" in k or "NaN" in k or "warm_start" in k: print("SEEN", k, v)
-for side, root in (("old", old_root), ("new", new_root)):
-    home = out / side
-    add_a_code(home); start(side, root, home, ["ancestors"])
-    done = start(side + ", resumed with one atom more,", root, home, ["train", "75", "0"])
-    print("   ", [l for l in (done.stdout + done.stderr).splitlines() if "Error" in l or "final model" in l][-2:])
-    if side == "new" and done.returncode: bad.append("resume")
 # The comparison must notice a wrong rule: a copy of the new code in which a case needs events 300 days apart.
 wrong_root, wrong_home = out / "wrong-code", out / "wrong"
 shutil.copytree(new_root, wrong_root, ignore=shutil.ignore_patterns(".git"))
@@ -250,10 +236,28 @@ f = wrong_root / "genterp" / "eval_cindex.py"; text = f.read_text(); assert text
 f.write_text(text.replace("CASE_GAP_DAYS = 30.0", "CASE_GAP_DAYS = 300.0"))
 shutil.copytree(out / "new", wrong_home)
 right = everything(out / "new")
+start("right rule, once more,", new_root, wrong_home, ["cindex"])
+repeated = everything(wrong_home); moved = sum(right[k] != repeated.get(k) for k in right if "cindex" in k)
+print("values that differ with the right rule:", moved)
+if moved: bad.append("the control is not repeatable")
 if start("wrong rule", wrong_root, wrong_home, ["cindex"]).returncode: bad.append("wrong rule did not run")
 wrong = everything(wrong_home)
 noticed = sum(right[k] != wrong.get(k) for k in right if "cindex" in k)
 print("values that differ with a wrong case rule:", noticed)
 if not noticed: bad.append("the comparison sees nothing")
+for side, root in (("old", old_root), ("new", new_root)):
+    home = out / side
+    add_a_code(home); start(side, root, home, ["ancestors"])
+    done = start(side + ", resumed with one atom more,", root, home, ["train", "75", "0"])
+    print("   ", [l for l in (done.stdout + done.stderr).splitlines() if "Error" in l or "final model" in l][-2:])
+    if side == "new" and done.returncode: bad.append("resume")
+# An atom that has left the vocabulary, but not the registry.
+for side, root in (("old", old_root), ("new", new_root)):
+    home = out / side; p = home / "genterp" / "etl" / "atom_registry.json"
+    registry = json.loads(p.read_text()); registry["SNOMED/retired"] = max(registry.values()) + 1; p.write_text(json.dumps(registry))
+    start(side, root, home, ["ancestors"]); done = start(side + ", with a retired atom,", root, home, ["train", "90", "0"])
+    skipped = "shape mismatch" in done.stdout + done.stderr
+    print("   ", side, "code trained", "WITHOUT its ancestor table" if skipped else "with its ancestor table")
+    if side == "new" and (skipped or done.returncode): bad.append("retired atom")
 print("END", "failed" if bad else "passed")
 sys.exit(bool(bad))

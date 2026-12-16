@@ -22,15 +22,23 @@ jobs:
           cache-dependency-path: pyproject.toml
       - run: pip install -q torch --index-url https://download.pytorch.org/whl/cpu
       - run: pip install -q -e . "pytest>=8" "ruff>=0.6" sqlglot matplotlib umap-learn
+      - run: git worktree add -q ../before b6157d7
+      - name: tests
+        run: ruff check --select F genterp scripts tests && python -m pytest -q
       - name: cells
+        if: always()
         run: |
           curl -sL -o ../library.zip https://codeload.github.com/OHDSI/PhenotypeLibrary/zip/refs/heads/main
-          python cells.py ../library.zip ../out 2>&1 | cut -c1-600 | tee ../cells.txt
-          grep -q "^END passed" ../cells.txt
+          python cells.py ../library.zip ../out 2>&1 | cut -c1-600 | tee figures.txt
+          grep -q "^END passed" figures.txt
+      - name: ancestors
+        if: always()
+        run: python anc_check.py ../before . ../out/etl
+      - name: training and evaluation
+        if: always()
+        run: python whole_run.py ../before . ../whole
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: figures
-          path: |
-            ../out/figures
-            ../cells.txt
+          path: figures*
