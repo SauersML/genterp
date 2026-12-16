@@ -835,6 +835,8 @@ def save_final_model(
     final_dir = output_dir / f"final-{trainer.state.global_step}-{uuid.uuid4().hex[:12]}"
     tmp_dir = output_dir / f".{final_dir.name}.tmp"
     trainer.save_model(str(tmp_dir))
+    if not trainer.is_world_process_zero():
+        return  # Only the first process has written the weights.
     write_runtime_state(tmp_dir, runtime)
     write_atom_registry_snapshot(tmp_dir, atom_registry)
     tmp_dir.replace(final_dir)
