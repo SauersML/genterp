@@ -6,12 +6,12 @@ import argparse
 import json
 import re
 import uuid
+from bisect import bisect
 from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass
 from functools import partial
 from itertools import islice
 from pathlib import Path
-from typing import Any
 
 import torch
 from torch.utils.data import DataLoader
@@ -19,19 +19,8 @@ from transformers.trainer_pt_utils import LengthGroupedSampler
 
 from genterp.data import CohortDataset, EventStore, collate
 from genterp.progress import ProgressLogger, count_parameters
-from genterp.runtime import (
-    GIB,
-    TorchRuntime,
-    accelerator_label,
-    configure_torch_runtime,
-    move_batch_to_device,
-)
-from genterp.train import (
-    GenterpForCausalLM,
-    atomic_write_json,
-    final_model_path,
-    tensor_core_padding_multiple,
-)
+from genterp.runtime import TorchRuntime, configure_torch_runtime, move_batch_to_device
+from genterp.train import GenterpForCausalLM, atomic_write_json, final_model_path
 from genterp.transcoder import CLTConfig, CrossLayerTranscoder, harvest_transcoder_acts, unwrap_genterp_model
 
 CLT_FINAL_POINTER_FILE = "final_clt.json"
@@ -51,12 +40,10 @@ class CLTTrainingConfig:
     weight_decay: float = 1e-2
     grad_clip_norm: float = 1.0
     activation_batch_tokens: int = 8192
-    subject_batch_size: int = 1
     eval_every: int = DEFAULT_EVAL_EVERY
     save_every: int = DEFAULT_SAVE_EVERY
     log_every: int = 10
     eval_batches: int = 8
-    max_events: int = 4096
     seed: int = 0
 
     def __post_init__(self) -> None:
@@ -94,28 +81,18 @@ def iter_activation_chunks(
         yield pre_mlp[start:stop], mlp_out[start:stop]
 
 
-def build_clt_dataloader(
-    dataset: CohortDataset,
-    *,
-    batch_size: int,
-    runtime: TorchRuntime,
-    training: bool,
-) -> DataLoader:
-    sampler = LengthGroupedSampler(batch_size, lengths=dataset.lengths) if training else None
-    workers = runtime.dataloader_num_workers
-    pad_to_multiple_of = tensor_core_padding_multiple(runtime)
-    kwargs: dict[str, Any] = {
-        "batch_size": batch_size,
-        "collate_fn": partial(collate, pad_to_multiple_of=pad_to_multiple_of),
-        "num_workers": workers,
-        "pin_memory": runtime.dataloader_pin_memory,
-        "persistent_workers": workers > 0,
-        "sampler": sampler,
-        "drop_last": training,
-    }
-    if workers > 0:
-        kwargs["prefetch_factor"] = runtime.dataloader_prefetch_factor
-    return DataLoader(dataset, **kwargs)
+def build_clt_dataloader(dataset: CohortDataset, *, runtime: TorchRuntime, training: bool) -> DataLoader:
+    return DataLoader(
+        dataset,
+        batch_size=runtime.batch_size,
+        collate_fn=partial(collate, pad_to_multiple_of=runtime.pad_to_multiple_of),
+        num_workers=runtime.dataloader_num_workers,
+        pin_memory=runtime.is_cuda,
+        persistent_workers=True,
+        prefetch_factor=runtime.prefetch_factor,
+        sampler=LengthGroupedSampler(runtime.batch_size, lengths=dataset.lengths) if training else None,
+        drop_last=training,
+    )
 
 
 def _clt_optimizer_param_groups(
@@ -136,10 +113,6 @@ def _clt_optimizer_param_groups(
         {"params": decay, "weight_decay": weight_decay},
         {"params": no_decay, "weight_decay": 0.0},
     ]
-
-
-def _grad_scaler(runtime: TorchRuntime) -> torch.amp.GradScaler:
-    return torch.amp.GradScaler("cuda", enabled=runtime.device.type == "cuda" and runtime.fp16)
 
 
 @torch.no_grad()
@@ -197,11 +170,7 @@ def save_clt_artifact(
     state = {
         "step": step,
         "training_config": asdict(training_cfg),
-        "runtime": {
-            "device_type": runtime.device.type,
-            "device_index": runtime.device.index,
-            "precision": "bf16" if runtime.bf16 else "fp16" if runtime.fp16 else "fp32",
-        },
+        "runtime": {"device_type": runtime.device.type, "precision": runtime.precision},
         "metrics": metrics or {},
     }
     atomic_write_json(tmp_dir / CLT_TRAINING_STATE_FILE, state)
@@ -300,7 +269,7 @@ def train_clt(
         _clt_optimizer_param_groups(clt, weight_decay=training_cfg.weight_decay),
         lr=training_cfg.learning_rate,
     )
-    scaler = _grad_scaler(runtime)
+    scaler = runtime.grad_scaler()
     generator = torch.Generator()
     generator.manual_seed(training_cfg.seed)
 
@@ -364,34 +333,6 @@ def train_clt(
     return last_metrics
 
 
-def _cuda_total_memory(runtime: TorchRuntime) -> int | None:
-    if runtime.device.type != "cuda":
-        return None
-    try:
-        return int(torch.cuda.get_device_properties(runtime.device).total_memory)
-    except (AssertionError, AttributeError, RuntimeError, ValueError):
-        return None
-
-
-def _default_activation_batch_tokens(runtime: TorchRuntime) -> int:
-    if runtime.device.type == "cuda":
-        total_memory = _cuda_total_memory(runtime)
-        if total_memory is None or total_memory < 8 * GIB:
-            return 256
-        if total_memory < 14 * GIB:
-            return 512
-        if total_memory < 24 * GIB:
-            return 1024
-        if total_memory < 48 * GIB:
-            return 2048
-        if total_memory < 80 * GIB:
-            return 4096
-        return 8192
-    if runtime.device.type == "mps":
-        return 512
-    return 256
-
-
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train a CLT on a frozen Genterp checkpoint.")
     parser.add_argument(
@@ -409,7 +350,7 @@ def main(argv: list[str] | None = None) -> None:
     setup = ProgressLogger("clt_setup")
 
     runtime = configure_torch_runtime()
-    setup.log("configure torch runtime", f"accelerator={accelerator_label(runtime)}")
+    setup.log("torch runtime", f"device={runtime}")
 
     data_dir = Path.home() / "genterp" / "etl"
     runs_dir = Path.home() / "genterp" / ("runs-tiny" if args.tiny else "runs")
@@ -447,16 +388,10 @@ def main(argv: list[str] | None = None) -> None:
     eval_dataset = CohortDataset(data_dir, split="validation", events=event_store, window_policy="last")
     setup.log("build CLT datasets", f"train={len(train_dataset):,} eval={len(eval_dataset):,}")
 
-    subject_batch_size = runtime.per_device_train_batch_size
-    activation_batch_tokens = _default_activation_batch_tokens(runtime)
-    training_cfg = CLTTrainingConfig(
-        steps=500 if args.tiny else DEFAULT_STEPS,
-        activation_batch_tokens=activation_batch_tokens,
-        subject_batch_size=subject_batch_size,
-    )
-
-    train_loader = build_clt_dataloader(train_dataset, batch_size=subject_batch_size, runtime=runtime, training=True)
-    eval_loader = build_clt_dataloader(eval_dataset, batch_size=subject_batch_size, runtime=runtime, training=False)
+    tokens = 512 if runtime.device.type == "mps" else 256 * 2 ** bisect((8, 14, 24, 48, 80), runtime.memory)
+    training_cfg = CLTTrainingConfig(steps=500 if args.tiny else DEFAULT_STEPS, activation_batch_tokens=tokens)
+    train_loader = build_clt_dataloader(train_dataset, runtime=runtime, training=True)
+    eval_loader = build_clt_dataloader(eval_dataset, runtime=runtime, training=False)
 
     n_features = 256 if args.tiny else 8192
     off_diagonal_rank = 4 if args.tiny else 32

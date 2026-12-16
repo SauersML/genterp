@@ -21,7 +21,6 @@ from genterp.train import (
     checkpoint_is_complete,
     checkpoint_runtime_state,
     final_model_path,
-    gradient_checkpointing_enabled,
     latest_checkpoint,
     save_final_model,
     why_reset_training_state,
@@ -54,26 +53,8 @@ class _SaveModelTrainer:
             _write_model_dir(Path(path))
 
 
-def _runtime(*, bf16: bool = True, fp16: bool = False, optim: str = "adamw_torch_fused") -> TorchRuntime:
-    return TorchRuntime(
-        device=torch.device("cuda", 0),
-        cuda_device_count=1,
-        cuda_name="accelerator",
-        cuda_capability=(8, 0),
-        per_device_train_batch_size=4,
-        bf16=bf16,
-        fp16=fp16,
-        tf32=True,
-        torch_compile=True,
-        torch_compile_backend="inductor",
-        torch_compile_mode="reduce-overhead",
-        optim=optim,
-        use_data_parallel=False,
-        dataloader_num_workers=2,
-        dataloader_pin_memory=True,
-        dataloader_prefetch_factor=4,
-        auto_find_batch_size=True,
-    )
+AMPERE = TorchRuntime(torch.device("cuda", 0), capability=(8, 0), memory=40, dataloader_num_workers=2)
+VOLTA = TorchRuntime(torch.device("cuda", 0), capability=(7, 0), memory=40, dataloader_num_workers=2)
 
 
 def _write_model_dir(path: Path) -> None:
@@ -82,12 +63,12 @@ def _write_model_dir(path: Path) -> None:
     (path / "model.safetensors").write_bytes(b"weights")
 
 
-def _write_complete_checkpoint(path: Path, runtime: TorchRuntime | None = None) -> None:
+def _write_complete_checkpoint(path: Path) -> None:
     _write_model_dir(path)
     (path / "trainer_state.json").write_text("{}")
     (path / "optimizer.pt").write_bytes(b"optimizer")
     (path / "scheduler.pt").write_bytes(b"scheduler")
-    write_runtime_state(path, runtime or _runtime())
+    write_runtime_state(path, AMPERE)
 
 
 def test_latest_checkpoint_empty_dir(tmp_path: Path):
@@ -135,7 +116,7 @@ def test_final_model_path_uses_atomic_pointer(tmp_path: Path):
 
 
 def test_save_final_model_writes_versioned_final_and_pointer(tmp_path: Path):
-    save_final_model(_SaveModelTrainer(), tmp_path, _runtime())
+    save_final_model(_SaveModelTrainer(), tmp_path, AMPERE)
 
     final_path = final_model_path(tmp_path)
 
@@ -145,7 +126,7 @@ def test_save_final_model_writes_versioned_final_and_pointer(tmp_path: Path):
 
 
 def test_only_the_first_process_names_the_final_model(tmp_path: Path):
-    save_final_model(_SaveModelTrainer(rank=1), tmp_path, _runtime())
+    save_final_model(_SaveModelTrainer(rank=1), tmp_path, AMPERE)
 
     assert list(tmp_path.iterdir()) == []
 
@@ -153,23 +134,20 @@ def test_only_the_first_process_names_the_final_model(tmp_path: Path):
 def test_training_state_is_reset_when_hardware_atoms_or_ancestors_change(tmp_path: Path):
     model = _model_with_ancestors([[0], [1], [2], [3]], [10, 20, 30])
     model.save_pretrained(tmp_path)
-    write_runtime_state(tmp_path, _runtime())
+    write_runtime_state(tmp_path, AMPERE)
     write_atom_registry_snapshot(tmp_path, {"A": 7})
     concepts = model.model.embed.ancestor_concepts
 
-    assert why_reset_training_state(tmp_path, _runtime(), concepts, {"A": 7}) == []
-    assert why_reset_training_state(tmp_path, _runtime(bf16=False, fp16=True), concepts, {"A": 7}) == ["hardware"]
-    assert why_reset_training_state(tmp_path, _runtime(optim="adamw_torch"), concepts, {"A": 7}) == ["hardware"]
+    assert why_reset_training_state(tmp_path, AMPERE, concepts, {"A": 7}) == []
+    assert why_reset_training_state(tmp_path, VOLTA, concepts, {"A": 7}) == ["hardware"]
     # As many ancestors as before, but one is another concept.
     changed = torch.tensor([10, 20, 31])
-    assert why_reset_training_state(tmp_path, _runtime(), changed, {"A": 6, "B": 7}) == ["atom registry", "ancestors"]
+    assert why_reset_training_state(tmp_path, AMPERE, changed, {"A": 6, "B": 7}) == ["atom registry", "ancestors"]
 
 
 def test_training_args_use_wsd_and_cuda_gradient_checkpointing(tmp_path: Path):
-    runtime = _runtime()
-    args = build_training_args(tmp_path, runtime)
+    args = build_training_args(tmp_path, AMPERE)
 
-    assert gradient_checkpointing_enabled(runtime)
     from genterp.train import MAX_STEPS, WARMUP_STEPS, WSD_DECAY_STEPS
     assert args["lr_scheduler_type"] == "warmup_stable_decay"
     assert args["warmup_steps"] == WARMUP_STEPS
@@ -353,25 +331,7 @@ def test_a_loaded_model_is_the_saved_one(tmp_path: Path):
 
 
 def test_trainer_keeps_lengths_on_host_for_attention_control_flow(tmp_path: Path):
-    runtime = TorchRuntime(
-        device=torch.device("meta"),
-        cuda_device_count=0,
-        cuda_name=None,
-        cuda_capability=None,
-        per_device_train_batch_size=1,
-        bf16=False,
-        fp16=False,
-        tf32=False,
-        torch_compile=False,
-        torch_compile_backend=None,
-        torch_compile_mode=None,
-        optim="adamw_torch",
-        use_data_parallel=False,
-        dataloader_num_workers=0,
-        dataloader_pin_memory=False,
-        dataloader_prefetch_factor=None,
-        auto_find_batch_size=False,
-    )
+    runtime = TorchRuntime(torch.device("meta"))
     trainer = GenterpTrainer(
         model=torch.nn.Linear(1, 1),
         args=transformers.TrainingArguments(output_dir=str(tmp_path)),
