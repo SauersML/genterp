@@ -15,8 +15,15 @@ if step == "ancestors":
 elif step.startswith("train"):
     import genterp.train as t
     t.MAX_STEPS = int(sys.argv[2]); t.WARMUP_STEPS = 5; t.WSD_DECAY_STEPS = 10
-    t.LOGGING_STEPS = 5; t.EVAL_STEPS = t.SAVE_STEPS = 15; t.BAG_LOSS_WEIGHT = float(sys.argv[3])
+    t.LOGGING_STEPS = 5; t.EVAL_STEPS = t.SAVE_STEPS = 15
+    seen, inner = [], t.GenterpTrainer.compute_loss
+    def noting(self, model, inputs, *args, **kwargs):
+        who = [f"{age:.3f}/{sex}/{n}" for age, sex, n in zip(inputs["censor_age"].tolist(), inputs["sex"].tolist(), inputs["length"].tolist())]
+        seen.append([self.state.global_step, model.training, type(model).__name__, self.args.world_size, who])
+        return inner(self, model, inputs, *args, **kwargs)
+    t.GenterpTrainer.compute_loss = noting
     t.main(["--tiny"])
+    open(os.path.join(os.environ["HOME"], f"seen-{os.environ.get('RANK', '0')}.json"), "w").write(json.dumps(seen))
 elif step == "clt":
     import genterp.clt_train as c
     real = c.CLTTrainingConfig
@@ -40,10 +47,10 @@ elif step == "parts":
         else: out[name] = repr(x)
     for seed in range(4):
         for anc in (0, 7):
-            for per_subject in (False, True):
-                for bag in (0.0, 0.3):
+            for per_subject in (False,):
+                for bag in (0.0,):
                     torch.manual_seed(seed)
-                    cfg = genterp.GenterpConfig(n_atoms=128, dim=32, n_heads=2, n_layers=3, n_static_blocks=1, k_static_summary=4, n_ancestor_rows=anc, **({'n_ancestor_cols': 3 if anc else 0} if hasattr(genterp.GenterpConfig, 'n_ancestor_cols') else {}), bag_loss_weight=bag, per_subject_loss_norm=per_subject, sampled_mark_negatives=16)
+                    cfg = genterp.GenterpConfig(n_atoms=128, dim=32, n_heads=2, n_layers=3, n_static_blocks=1, k_static_summary=4, n_ancestor_rows=anc, **({'n_ancestor_cols': 3 if anc else 0} if hasattr(genterp.GenterpConfig, 'n_ancestor_cols') else {}), sampled_mark_negatives=16)
                     model = genterp.Genterp(cfg)
                     model.value_mod.set_stats(torch.randn(128), torch.rand(128) + 0.5, torch.rand(128) < 0.5)
                     if anc:
@@ -51,16 +58,12 @@ elif step == "parts":
                         torch.nn.init.normal_(model.embed.ancestor_embedding.weight, std=0.1)
                     batch = make_batch(B=4, T=14, n_atoms=128, seed=seed)
                     if seed == 3: batch["event_pad"][1, 1:] = True; batch["censor_age"][2] = float("nan")
-                    g = torch.Generator().manual_seed(seed)
-                    batch["event_groups"] = torch.randint(0, 2, (4, 14), generator=g).cumsum(1) - 0
-                    batch["event_groups"] -= batch["event_groups"][:, :1].clone()
                     for mode in ("train", "eval"):
                         getattr(model, mode)(); model.zero_grad(set_to_none=True)
                         key = f"{seed}/{anc}/{per_subject}/{bag}/{mode}"
                         loss = model.loss(**batch); loss["loss"].backward()
                         put(key, loss)
                         put(key + "/grad", {n: p.grad if p.grad is not None else "none" for n, p in model.named_parameters()})
-                    batch.pop("event_groups")
                     with torch.no_grad():
                         put(key + "/forward", model(**batch, return_transcoder_acts=True))
                         h, cache = decode_init(model, batch)
@@ -145,9 +148,10 @@ def add_a_code(home):
 def start(side, root, home, step, processes=1):
     env = {**os.environ, "HOME": str(home), "OMP_NUM_THREADS": "1", "PYTHONPATH": str(root), "HF_HUB_OFFLINE": "1", "PYTHONHASHSEED": "0",
            "MKL_CBWR": "COMPATIBLE", "MKL_NUM_THREADS": "1", "ATEN_CPU_CAPABILITY": "default", "OPENBLAS_NUM_THREADS": "1"}
+    if home.name.startswith("two-"): env["ACCELERATE_USE_CPU"] = "true"  # Without it, processes on a CPU never connect.
     runner = home.parent / "runner.py"; runner.write_text(RUNNER)
     launch = ["-c", RUNNER] if processes == 1 else ["-m", "torch.distributed.run", "--standalone", f"--nproc_per_node={processes}", str(runner)]
-    done = subprocess.run([sys.executable, *launch, *step], cwd=root, env=env, capture_output=True, text=True)
+    done = subprocess.run([sys.executable, *launch, *step], cwd=root, env=env, capture_output=True, text=True, timeout=900)
     print(side, *step, "exit", done.returncode, "lines printed", done.stdout.count("\n") + done.stderr.count("\n"), flush=True)
     return done
 
@@ -189,7 +193,7 @@ def everything(home):
     return found
 
 
-STEPS = [["ancestors"], ["parts"], ["train", "30", "0"], ["train", "45", "0"], "add", ["ancestors"], ["train", "60", "0.2"],
+STEPS = [["ancestors"], ["parts"], ["train", "30", "0"], ["train", "45", "0"], "add", ["ancestors"], ["train", "60", "0"],
          ["clt", "80"], ["clt", "120"], ["cindex"], ["rollout"], ["demo"]]
 def go(side, root, out):
     home = out / side; home.mkdir(parents=True)
@@ -282,34 +286,51 @@ for side, root in (("old", old_root), ("new", new_root)):
     skipped = "shape mismatch" in done.stdout + done.stderr
     print("   ", side, "code trained", "WITHOUT its ancestor table" if skipped else "with its ancestor table")
     if side == "new" and (skipped or done.returncode): bad.append("retired atom")
-# Two processes, as accelerate starts them on a machine with two GPUs.
-two = {}
-for side, root in (("old", old_root), ("again", old_root), ("new", new_root)):
+# Two processes, as accelerate starts them on a machine with two GPUs, and one with the same data.
+oldest_root = Path(sys.argv[4]).resolve()
+two, watched = {}, {}
+for side, root in (("one", new_root), ("oldest", oldest_root), ("old", old_root), ("again", old_root), ("new", new_root)):
     home = out / f"two-{side}"; home.mkdir(); make_etl(home)
     start(side, root, home, ["ancestors"])
-    done = start(side + ", two processes,", root, home, ["train", "30", "0"], processes=2)
+    count = 1 if side == "one" else 2
+    done = start(f"{side}, {count} connected,", root, home, ["train", "30", "0"], processes=count)
     if done.returncode:
-        print((done.stdout + done.stderr)[-3000:])
-        if side == "new": bad.append("two processes")
+        print((done.stdout + done.stderr)[-6000:])
+        bad.append(f"{side} did not run")
+        continue
     two[side] = everything(home)
-shared = [k for k in two["old"].keys() & two["new"].keys() if two["old"][k] == two["again"].get(k) and not MEANT.search(k)]
-apart = [k for k in shared if two["old"][k] != two["new"][k] and not PART.search(k)]
-# Subjects behind the logged group losses: one process sees all, and of two each sees half.
+    watched[side] = [json.loads((home / f"seen-{rank}.json").read_text()) for rank in range(count)]
+    for rank, rows in enumerate(watched[side]):
+        print("  ", side, "process", rank, "of", {r[3] for r in rows}, "trains", {r[2] for r in rows if r[1]}, "evaluates", {r[2] for r in rows if not r[1]})
+        if {r[3] for r in rows} != {count}: bad.append(f"{side}: processes are not connected")
 def scored(values):
+    """Subjects behind the logged group losses of each evaluation."""
     seen = {}
     for k, v in values.items():
         m = re.search(r"trainer_state\.json .*/log_history/(\d+)/eval_group_sex_\w+_n$", k)
         if m and "checkpoint-30" in k: seen[m[1]] = seen.get(m[1], 0) + float(v)
     return sorted(seen.values())
-people = {"one": scored(new), "two, old code": scored(two["old"]), "two, new code": scored(two["new"])}
-print("subjects behind the group losses of each evaluation:", people)
-if not people["two, new code"] or min(people["two, new code"]) < max(people["one"] or [1e9]): bad.append("subjects missing with two processes")
-if people["two, old code"] and max(people["two, old code"]) >= max(people["one"]): bad.append("the old code had them all: this check sees nothing")
-print("two processes:", len(shared), "values in both and repeatable,", sum("model.safetensors" in k for k in shared), "of them weights;", len(apart), "different")
-for k in sorted(apart)[:30]: print("DIFFERENT with two processes", k, "|", two["old"][k][:120], "|", two["new"][k][:120])
-alone = sum(new.get(k) != two["new"].get(k) for k in two["new"] if "checkpoint-30/model.safetensors" in k)
-print("weights after 30 steps that differ between one process and two:", alone)
-if apart or not any("model.safetensors" in k for k in shared): bad.append("two processes differ")
+for side, ranks in watched.items():
+    for step in sorted({r[0] for r in ranks[0] if not r[1]}):
+        parts = [[who for r in rows if not r[1] and r[0] == step for who in r[4]] for rows in ranks]
+        print(f"   {side}, evaluation at step {step}: subjects per process {[len(p) for p in parts]}, different ones in all {len(set(sum(parts, [])))}")
+    steps = sorted({r[0] for r in ranks[0] if r[1]})
+    same = [s for s in steps if len(ranks) == 2 and {w for r in ranks[0] if r[1] and r[0] == s for w in r[4]} & {w for r in ranks[1] if r[1] and r[0] == s for w in r[4]}]
+    print(f"   {side}: {len(steps)} training steps, in {len(same)} both processes had the same subject")
+people = {side: scored(values) for side, values in two.items()}
+print("subjects behind the logged group losses:", people)
+if people.get("new") != people.get("one") or not people.get("one"): bad.append("subjects missing with two processes")
+if not people.get("old") or max(people["old"]) >= max(people["one"]): bad.append("the old code had them all: this check sees nothing")
+for side in ("oldest", "old"):
+    if side not in two or "new" not in two or "again" not in two: continue
+    shared = [k for k in two[side].keys() & two["new"].keys() if not MEANT.search(k) and (side == "oldest" or two["old"][k] == two["again"].get(k))]
+    apart = [k for k in shared if two[side][k] != two["new"][k] and not PART.search(k)]
+    weights = sum("model.safetensors" in k for k in shared)
+    print(f"two processes, {side} and new: {len(shared)} values in both, {weights} of them weights; {len(apart)} different")
+    for k in sorted(apart)[:40]: print("DIFFERENT with two processes", side, k, "|", two[side][k][:120], "|", two["new"][k][:120])
+    if apart or not weights: bad.append(f"two processes differ from the {side} code")
+alone = [k for k in two.get("one", {}) if "checkpoint-30/model.safetensors" in k and two["one"][k] != two.get("new", {}).get(k)]
+print("weights after 30 steps that differ between one process and two:", len(alone))
 if not alone: bad.append("two processes trained like one")
 print("REASONS", bad)
 print("END", "failed" if bad else "passed")
