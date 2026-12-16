@@ -11,15 +11,14 @@ from genterp.train import build_training_args
 GIB = 1024**3
 
 
-def _choose(monkeypatch: pytest.MonkeyPatch, *gpus: tuple[int, int, int, int]) -> TorchRuntime:
-    """The runtime on a machine with these GPUs: capability (two numbers), GiB of memory, processors."""
+def _choose(monkeypatch: pytest.MonkeyPatch, *gpus: tuple[int, int, int]) -> TorchRuntime:
+    """The runtime on a machine with these GPUs: capability (two numbers) and GiB of memory."""
     current = []
     properties = [
-        SimpleNamespace(major=major, minor=minor, total_memory=gib * GIB, multi_processor_count=processors)
-        for major, minor, gib, processors in gpus
+        SimpleNamespace(major=major, minor=minor, total_memory=gib * GIB)
+        for major, minor, gib in gpus
     ]
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "device_count", lambda: len(gpus))
     monkeypatch.setattr(torch.cuda, "get_device_properties", properties.__getitem__)
     monkeypatch.setattr(torch.cuda, "set_device", current.append)
     runtime = configure_torch_runtime()
@@ -39,7 +38,7 @@ def test_batch_size_grows_with_memory(gib: int, batch_size: int):
     ((9, 0), "bf16", "max-autotune", "adamw_torch_fused"),
 ])
 def test_a_gpu_gets_only_what_it_supports(monkeypatch, tmp_path, capability, precision, compile_mode, optim):
-    runtime = _choose(monkeypatch, (*capability, 24, 80))
+    runtime = _choose(monkeypatch, (*capability, 24))
     args = build_training_args(tmp_path, runtime)
 
     assert runtime.precision == precision
@@ -49,20 +48,15 @@ def test_a_gpu_gets_only_what_it_supports(monkeypatch, tmp_path, capability, pre
     assert args["optim"] == optim
 
 
-@pytest.mark.parametrize("gpus, best", [
-    ([(7, 5, 16, 40), (9, 0, 180, 120), (8, 0, 80, 108), (8, 9, 24, 60)], 1),
-    ([(6, 1, 80, 20), (7, 5, 16, 40), (7, 0, 16, 80)], 2),
-    ([(8, 0, 40, 100)] * 4, 0),
-])
-def test_one_process_takes_the_best_gpu(monkeypatch, gpus, best):
-    assert _choose(monkeypatch, *gpus).device == torch.device("cuda", best)
+@pytest.mark.parametrize("rank, index", [(None, 0), ("0", 0), ("2", 2)])
+def test_each_process_of_accelerate_takes_its_own_gpu(monkeypatch, rank, index):
+    if rank is not None:
+        monkeypatch.setenv("LOCAL_RANK", rank)
 
+    runtime = _choose(monkeypatch, (8, 0, 80), (8, 0, 80), (7, 0, 16))
 
-def test_each_process_of_accelerate_takes_its_own_gpu(monkeypatch):
-    monkeypatch.setenv("WORLD_SIZE", "4")
-    monkeypatch.setenv("LOCAL_RANK", "2")
-
-    assert _choose(monkeypatch, *[(8, 0, 64, 80)] * 4).device == torch.device("cuda", 2)
+    assert runtime.device == torch.device("cuda", index)
+    assert runtime.memory == (16 if index == 2 else 80)
 
 
 @pytest.mark.parametrize("mps, device", [(True, "mps"), (False, "cpu")])

@@ -6,12 +6,13 @@ import json
 import os
 import re
 import uuid
+from bisect import bisect, bisect_left
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict
 from functools import partial
 from itertools import chain
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from genterp.eval_cindex import CindexCohort
@@ -22,9 +23,9 @@ import torch
 import transformers
 from safetensors import safe_open
 from safetensors.torch import load_file
-from torch.utils.data import DataLoader, Dataset, IterableDataset, Subset
-from transformers import trainer as hf_trainer
+from torch.utils.data import DataLoader, Dataset, Sampler, Subset
 from transformers.trainer_pt_utils import LengthGroupedSampler
+from transformers.trainer_utils import seed_worker
 
 from genterp.data import AtomVocab, CohortDataset, EventStore, collate
 from genterp.modeling import Genterp, GenterpConfig
@@ -76,6 +77,9 @@ CINDEX_MAX_SUBJECTS_IN_LOOP = 8192
 # Above 0, the mark projection also scores the atoms of the next time group as a set.
 BAG_LOSS_WEIGHT = 0.0
 BAG_LOSS_NEGATIVES = 256
+# Groups of the stratified eval loss: years at the last event, and number of events.
+AGE_BANDS = ("age_<18", "age_18_40", "age_40_65", "age_65_80", "age_80+")
+EVENT_BANDS = ("util_p0_64", "util_p64_256", "util_p256_1024", "util_p1024_3000", "util_p3000+")
 
 
 class GenterpHFConfig(transformers.PretrainedConfig):
@@ -91,9 +95,7 @@ class _LengthAwareSubset(Subset):
 
     def __init__(self, dataset: Dataset, indices: list[int]):
         super().__init__(dataset, indices)
-        parent_lengths = getattr(dataset, "lengths", None)
-        if parent_lengths is not None:
-            self.lengths = np.asarray(parent_lengths, dtype=np.int64)[indices]
+        self.lengths = np.asarray(dataset.lengths, dtype=np.int64)[indices]
 
 
 class GenterpForCausalLM(transformers.PreTrainedModel):
@@ -220,26 +222,10 @@ class VerboseTrainerProgressCallback(transformers.TrainerCallback):
         self.logger.log("training loop ends", f"global_step={state.global_step:,}")
 
 
-def _limit_dataloader_worker_threads() -> None:
-    for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
-        os.environ[name] = "1"
-    torch.set_num_threads(1)
-
-
-def _seed_and_limit_train_worker(worker_id: int, *, num_workers: int, rank: int) -> None:
-    _limit_dataloader_worker_threads()
-    hf_trainer.seed_worker(worker_id, num_workers=num_workers, rank=rank)
-
-
-def _limit_eval_worker(worker_id: int) -> None:
-    del worker_id
-    _limit_dataloader_worker_threads()
-
-
 class GenterpTrainer(transformers.Trainer):
     def __init__(
         self,
-        *args,
+        *,
         runtime: TorchRuntime | None = None,
         reset_training_state_on_resume: bool = False,
         cindex_cohort: CindexCohort | None = None,
@@ -254,9 +240,9 @@ class GenterpTrainer(transformers.Trainer):
         self._group_eval_accum: dict[str, tuple[float, float]] = {}
         # Scored at every eval, so its curve is in trainer_state.json beside eval_loss.
         self._cindex_cohort = cindex_cohort
-        super().__init__(*args, **kwargs)
-        if runtime is not None and runtime.is_cuda:
-            self.args._n_gpu = 1  # Else transformers would split each batch over all GPUs, with DataParallel.
+        # Else transformers multiplies the batch size by the number of GPUs, for DataParallel.
+        kwargs["args"]._n_gpu = 1
+        super().__init__(**kwargs)
 
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Zero non-finite gradient entries before the trainer clips.
@@ -298,31 +284,6 @@ class GenterpTrainer(transformers.Trainer):
             return loss, outputs
         return loss
 
-    @staticmethod
-    def _age_band(age_days: float) -> str:
-        years = age_days / 365.25
-        if years < 18.0:
-            return "age_<18"
-        if years < 40.0:
-            return "age_18_40"
-        if years < 65.0:
-            return "age_40_65"
-        if years < 80.0:
-            return "age_65_80"
-        return "age_80+"
-
-    @staticmethod
-    def _utilization_decile(n_events: int) -> str:
-        if n_events <= 64:
-            return "util_p0_64"
-        if n_events <= 256:
-            return "util_p64_256"
-        if n_events <= 1024:
-            return "util_p256_1024"
-        if n_events <= 3000:
-            return "util_p1024_3000"
-        return "util_p3000+"
-
     def _record_group_stratified(self, inputs: Mapping[str, torch.Tensor], ld: Mapping[str, torch.Tensor]) -> None:
         """Bucket per-subject losses by sex, age at the last event, and number of events."""
         if "per_subject_time_sum" not in ld:
@@ -336,8 +297,8 @@ class GenterpTrainer(transformers.Trainer):
             mean_loss = float(sums[i] / counts[i])
             for group_key in (
                 {0: "sex_female", 1: "sex_male"}.get(sex, "sex_unknown"),
-                self._age_band(last_ages[i]),
-                self._utilization_decile(length),
+                AGE_BANDS[bisect((18, 40, 65, 80), last_ages[i] / 365.25)],
+                EVENT_BANDS[bisect_left((64, 256, 1024, 3000), length)],
             ):
                 loss_sum, n = self._group_eval_accum.get(group_key, (0.0, 0.0))
                 self._group_eval_accum[group_key] = (loss_sum + mean_loss, n + 1.0)
@@ -386,108 +347,43 @@ class GenterpTrainer(transformers.Trainer):
             logs.update(self._drain_loss_bucket(self._loss_accum_train))
         return super().log(logs, *args, **kwargs)
 
-    def _get_train_sampler(self, train_dataset=None) -> torch.utils.data.Sampler | None:
-        train_dataset = self.train_dataset if train_dataset is None else train_dataset
-        if (
-            train_dataset is not None
-            and self.args.train_sampling_strategy == "group_by_length"
-            and hasattr(train_dataset, "lengths")
-        ):
-            batch_size = self.args.train_batch_size * self.args.gradient_accumulation_steps
-            return LengthGroupedSampler(
-                batch_size,
-                lengths=train_dataset.lengths,
-            )
-        return super()._get_train_sampler(train_dataset)
-
-    def _get_eval_sampler(self, eval_dataset) -> torch.utils.data.Sampler | None:
+    def _get_train_sampler(self, train_dataset: Dataset | None = None) -> Sampler:
         """Give the sampler our lengths; it would look for them in an ``input_ids`` field we do not have."""
-        if (
-            eval_dataset is not None
-            and self.args.train_sampling_strategy == "group_by_length"
-            and hasattr(eval_dataset, "lengths")
-        ):
-            return LengthGroupedSampler(self.args.eval_batch_size, lengths=eval_dataset.lengths)
-        return super()._get_eval_sampler(eval_dataset)
+        dataset = self.train_dataset if train_dataset is None else train_dataset
+        return LengthGroupedSampler(self.args.train_batch_size * self.args.gradient_accumulation_steps, lengths=dataset.lengths)
+
+    def _get_eval_sampler(self, eval_dataset: Dataset) -> Sampler:
+        return LengthGroupedSampler(self.args.eval_batch_size, lengths=eval_dataset.lengths)
 
     def _get_dataloader(
         self,
         dataset: Dataset,
         description: str,
         batch_size: int,
-        sampler_fn: Callable[[Dataset], torch.utils.data.Sampler] | None = None,
+        sampler_fn: Callable[[Dataset], Sampler],
         is_training: bool = False,
         dataloader_key: str | None = None,
     ) -> DataLoader:
-        data_collator = self.data_collator
-        if hf_trainer.is_datasets_available() and isinstance(dataset, hf_trainer.datasets.Dataset):
-            dataset = self._remove_unused_columns(dataset, description=description)
-        else:
-            data_collator = self._get_collator_with_removed_columns(self.data_collator, description=description)
+        """Evaluate with at most two workers, which end with the evaluation.
 
-        should_fork = torch.backends.mps.is_available() and self.args.dataloader_num_workers > 1
-        worker_init_fn = None
-        if self.args.dataloader_num_workers > 0:
-            worker_init_fn = (
-                partial(
-                    _seed_and_limit_train_worker,
-                    num_workers=self.args.dataloader_num_workers,
-                    rank=self.args.process_index,
-                )
-                if is_training
-                else _limit_eval_worker
-            )
-
-        # Each worker copies the events table (1.7GB even for the tiny cohort), so
-        # eval workers that stayed alive between evals ran the machine out of memory.
-        num_workers = self.args.dataloader_num_workers if is_training else min(2, self.args.dataloader_num_workers)
-        persistent_workers = self.args.dataloader_persistent_workers if is_training else False
-
-        dataloader_params = {
-            "batch_size": batch_size,
-            "collate_fn": data_collator,
-            "num_workers": num_workers,
-            "pin_memory": self.args.dataloader_pin_memory,
-            "persistent_workers": persistent_workers,
-            "multiprocessing_context": "fork" if should_fork else None,
-            "worker_init_fn": worker_init_fn,
-        }
-
-        if not isinstance(dataset, IterableDataset):
-            if sampler_fn is not None:
-                dataloader_params["sampler"] = sampler_fn(dataset)
-            dataloader_params["drop_last"] = self.args.dataloader_drop_last
-            dataloader_params["prefetch_factor"] = self.args.dataloader_prefetch_factor
-
-        dataloader = self.accelerator.prepare(DataLoader(dataset, **dataloader_params))
-
-        if dataloader_key is not None and self.args.dataloader_persistent_workers:
-            if hasattr(self, "_eval_dataloaders"):
-                self._eval_dataloaders[dataloader_key] = dataloader
-            else:
-                self._eval_dataloaders = {dataloader_key: dataloader}
-
-        return dataloader
-
-    def _prepare_input(self, data: Any) -> Any:
-        if isinstance(data, torch.Tensor):
-            device = self.runtime.device if self.runtime is not None else self.args.device
-            return data.to(device, non_blocking=device.type == "cuda")
-        if isinstance(data, Mapping):
-            return type(data)(
-                (key, value if key == "length" and isinstance(value, torch.Tensor) else self._prepare_input(value))
-                for key, value in data.items()
-            )
-        if isinstance(data, tuple):
-            return tuple(self._prepare_input(value) for value in data)
-        if isinstance(data, list):
-            return [self._prepare_input(value) for value in data]
-        return data
-
-    def _move_model_to_device(self, model: torch.nn.Module, device: torch.device) -> None:
-        if self.runtime is not None:
-            device = self.runtime.device
-        super()._move_model_to_device(model, device)
+        Each worker copies the events table (1.7GB even for the tiny cohort), so
+        those that stayed alive between evals ran the machine out of memory.
+        """
+        args = self.args
+        workers = args.dataloader_num_workers if is_training else min(2, args.dataloader_num_workers)
+        return self.accelerator.prepare(DataLoader(
+            dataset,
+            batch_size=batch_size,
+            sampler=sampler_fn(dataset),
+            collate_fn=self.data_collator,
+            num_workers=workers,
+            multiprocessing_context="fork" if torch.backends.mps.is_available() and workers > 1 else None,
+            worker_init_fn=partial(seed_worker, num_workers=workers, rank=args.process_index) if is_training else None,
+            persistent_workers=is_training and args.dataloader_persistent_workers,
+            prefetch_factor=args.dataloader_prefetch_factor,
+            pin_memory=args.dataloader_pin_memory,
+            drop_last=args.dataloader_drop_last,
+        ))
 
     def evaluation_loop(self, *args, **kwargs):
         """Add per-disease C-index on the validation cohort to the eval metrics."""

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 import torch
@@ -16,7 +15,6 @@ from genterp.train import (
     GenterpForCausalLM,
     GenterpHFConfig,
     GenterpTrainer,
-    _limit_eval_worker,
     build_training_args,
     checkpoint_is_complete,
     checkpoint_runtime_state,
@@ -330,33 +328,12 @@ def test_a_loaded_model_is_the_saved_one(tmp_path: Path):
         assert [name for name in expected if not torch.equal(expected[name], found[name])] == []
 
 
-def test_trainer_keeps_lengths_on_host_for_attention_control_flow(tmp_path: Path):
-    runtime = TorchRuntime(torch.device("meta"))
-    trainer = GenterpTrainer(
-        model=torch.nn.Linear(1, 1),
-        args=transformers.TrainingArguments(output_dir=str(tmp_path)),
-        runtime=runtime,
-    )
-    batch = {"event_atoms": torch.ones(2, 4), "length": torch.tensor([4, 2])}
+def test_one_process_keeps_its_batch_size_beside_other_gpus(tmp_path: Path):
+    args = transformers.TrainingArguments(output_dir=str(tmp_path), per_device_train_batch_size=3, use_cpu=True)
+    args._n_gpu = 4  # What transformers finds on a machine with four.
+    trainer = GenterpTrainer(model=torch.nn.Linear(1, 1), args=args)
 
-    prepared = trainer._prepare_input(batch)
-
-    assert prepared["event_atoms"].device == runtime.device
-    assert prepared["length"].device.type == "cpu"
-
-
-def test_dataloader_worker_thread_limits(monkeypatch):
-    set_threads = []
-    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
-    monkeypatch.setattr(torch, "set_num_threads", set_threads.append)
-
-    _limit_eval_worker(0)
-
-    assert set_threads == [1]
-    assert os.environ["OMP_NUM_THREADS"] == "1"
-    assert os.environ["OPENBLAS_NUM_THREADS"] == "1"
-    assert os.environ["MKL_NUM_THREADS"] == "1"
-    assert os.environ["NUMEXPR_NUM_THREADS"] == "1"
+    assert trainer._train_batch_size == trainer.args.train_batch_size == 3
 
 
 def test_compute_loss_works_through_distributed_wrapper(tmp_path: Path):

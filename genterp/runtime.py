@@ -63,23 +63,18 @@ class TorchRuntime:
 
 
 def configure_torch_runtime() -> TorchRuntime:
-    """Choose the device of this process and make it torch's current one."""
+    """Describe the device of this process and make it torch's current one."""
     torch.set_float32_matmul_precision("high")
     if not torch.cuda.is_available():
         mps = torch.backends.mps.is_available()
         return TorchRuntime(torch.device("mps" if mps else "cpu"), dataloader_num_workers=4 if mps else 2)
-    gpus = [torch.cuda.get_device_properties(index) for index in range(torch.cuda.device_count())]
-    if int(os.environ.get("WORLD_SIZE", "1")) > 1:  # Set by `accelerate launch`, one process for each GPU.
-        index = int(os.environ["LOCAL_RANK"])
-    else:
-        index = max(
-            range(len(gpus)), key=lambda i: (min(gpus[i].major, 8), gpus[i].total_memory, gpus[i].multi_processor_count)
-        )
+    index = int(os.environ.get("LOCAL_RANK", 0))  # `accelerate launch` starts one process for each GPU.
     torch.cuda.set_device(index)
+    gpu = torch.cuda.get_device_properties(index)
     return TorchRuntime(
         torch.device("cuda", index),
-        capability=(gpus[index].major, gpus[index].minor),
-        memory=gpus[index].total_memory / 1024**3,
+        capability=(gpu.major, gpu.minor),
+        memory=gpu.total_memory / 1024**3,
         dataloader_num_workers=min(8, max(2, (os.cpu_count() or 8) // 4)),
     )
 
