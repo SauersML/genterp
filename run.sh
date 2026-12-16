@@ -9,9 +9,8 @@ log() {
 
 cd "$(dirname "$0")"
 export PYTHONUNBUFFERED=1
-# On network filesystems file times lag, and a cached .pyc can hide newer source.
-export PYTHONDONTWRITEBYTECODE=1
-find . -type d -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
+# On network filesystems file times lag, and an older .pyc can hide newer source.
+export PYTHONPYCACHEPREFIX="$(mktemp -d)"
 
 # Processes of an aborted run would write the same files and hold the GPU.
 for pattern in "python.*scripts\.aou_etl" "python.*genterp\.train" "python.*genterp\.clt_train"; do
