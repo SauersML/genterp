@@ -199,26 +199,26 @@ class GenterpForCausalLM(transformers.PreTrainedModel):
 
     def load_state_dict(self, state_dict, strict=True, assign=False):
         """Warm-load vocab-shaped tensors by canonical atom code, never prefix order."""
+        embed = self.model.embed
         ancestor_key = "model.embed.ancestor_ids"
-        if ancestor_key in state_dict:
-            ancestor_ids = state_dict[ancestor_key]
-            if (
-                torch.is_tensor(ancestor_ids)
-                and ancestor_ids.ndim == 2
-                and int(ancestor_ids.shape[0]) == self.model.embed.embedding.num_embeddings
-                and (
-                    ancestor_ids.numel() == 0
-                    or int(ancestor_ids.max().item()) < self.model.embed.ancestor_embedding.num_embeddings
-                )
-            ):
-                self.model.embed.set_ancestor_ids(ancestor_ids)
+        saved = state_dict.get(ancestor_key)
+        # Otherwise its rows are those of other atoms, and the current table stays.
+        if (
+            saved is not None
+            and self._atom_id_remap is None
+            and saved.shape[0] == embed.embedding.num_embeddings
+            and (saved.numel() == 0 or int(saved.max()) < embed.ancestor_embedding.num_embeddings)
+        ):
+            embed.set_ancestor_ids(saved)
 
         own = super().state_dict()
         actions: list[str] = []
         filtered: dict[str, torch.Tensor] = {}
         for k, v in state_dict.items():
             own_v = own.get(k)
-            if own_v is None or k == ancestor_key:
+            if k == ancestor_key:
+                continue
+            if own_v is None:
                 filtered[k] = v
                 continue
             by_atom = k in self._vocab_axis_keys
@@ -242,8 +242,7 @@ class GenterpForCausalLM(transformers.PreTrainedModel):
             else:
                 action = "dropped (incompatible)"
             actions.append(f"{k} ckpt{tuple(v.shape)}→cur{tuple(own_v.shape)} [{action}]")
-        if ancestor_key not in state_dict and ancestor_key in own:
-            filtered[ancestor_key] = own[ancestor_key].detach().clone()
+        filtered[ancestor_key] = own[ancestor_key].detach().clone()
         if actions:
             preview = ", ".join(actions[:5])
             if len(actions) > 5:
