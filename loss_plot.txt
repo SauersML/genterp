@@ -80,7 +80,7 @@ for ax, names, title, scale in zip(
     for name in names:
         x, y = series(train, name)
         [line] = ax.plot(x, y, alpha=0.2, lw=0.8)
-        ax.plot(x, smooth(y), lw=2, color=line.get_color(), label=name)
+        ax.plot(x, y if name == "learning_rate" else smooth(y), lw=2, color=line.get_color(), label=name)
     ax.set(title=title, xlabel="step", yscale=scale)
     ax.xaxis.set_major_formatter(EngFormatter(sep=""))
     ax.xaxis.set_major_locator(MaxNLocator(6))

@@ -53,7 +53,7 @@ from genterp.data import (
     split_static_and_events,
 )
 from genterp.progress import ProgressLogger, count_parameters
-from genterp.runtime import TorchRuntime, accelerator_label, configure_torch_runtime, move_batch_to_device
+from genterp.runtime import TorchRuntime, configure_torch_runtime, move_batch_to_device
 from genterp.train import GenterpForCausalLM, final_model_path
 from genterp.vocab import newest_etl_cache
 
@@ -522,9 +522,9 @@ def load_for_eval(
     if final is None:
         raise SystemExit(f"no final model under {runs_dir}; run genterp.train first")
     model = GenterpForCausalLM.from_pretrained(final).to(runtime.device).eval().requires_grad_(False)
-    logger.log("model loaded", f"device={accelerator_label(runtime)} path={final} params={count_parameters(model):,}")
+    logger.log("model loaded", f"device={runtime} path={final} params={count_parameters(model):,}")
     vocab = AtomVocab(dict(json.loads((etl_dir / "vocab.json").read_text())))
-    cohort = prepare_cindex_cohort(etl_dir, vocab, pin_memory=runtime.dataloader_pin_memory)
+    cohort = prepare_cindex_cohort(etl_dir, vocab, pin_memory=runtime.is_cuda)
     logger.log("cohort ready", f"subjects={len(cohort.subjects):,} diseases={len(cohort.diseases)}")
     return logger, runtime, runs_dir, Path(final), model, cohort
 

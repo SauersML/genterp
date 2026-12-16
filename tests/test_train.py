@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
+import numpy as np
 import torch
 import transformers
 from transformers.trainer_pt_utils import LengthGroupedSampler
 
+from genterp.data import collate
 from genterp.runtime import TorchRuntime
 from genterp.train import (
     EVAL_STEPS,
@@ -16,12 +17,10 @@ from genterp.train import (
     GenterpForCausalLM,
     GenterpHFConfig,
     GenterpTrainer,
-    _limit_eval_worker,
     build_training_args,
     checkpoint_is_complete,
     checkpoint_runtime_state,
     final_model_path,
-    gradient_checkpointing_enabled,
     latest_checkpoint,
     save_final_model,
     why_reset_training_state,
@@ -54,26 +53,8 @@ class _SaveModelTrainer:
             _write_model_dir(Path(path))
 
 
-def _runtime(*, bf16: bool = True, fp16: bool = False, optim: str = "adamw_torch_fused") -> TorchRuntime:
-    return TorchRuntime(
-        device=torch.device("cuda", 0),
-        cuda_device_count=1,
-        cuda_name="accelerator",
-        cuda_capability=(8, 0),
-        per_device_train_batch_size=4,
-        bf16=bf16,
-        fp16=fp16,
-        tf32=True,
-        torch_compile=True,
-        torch_compile_backend="inductor",
-        torch_compile_mode="reduce-overhead",
-        optim=optim,
-        use_data_parallel=False,
-        dataloader_num_workers=2,
-        dataloader_pin_memory=True,
-        dataloader_prefetch_factor=4,
-        auto_find_batch_size=True,
-    )
+AMPERE = TorchRuntime(torch.device("cuda", 0), capability=(8, 0), memory=40, dataloader_num_workers=2)
+VOLTA = TorchRuntime(torch.device("cuda", 0), capability=(7, 0), memory=40, dataloader_num_workers=2)
 
 
 def _write_model_dir(path: Path) -> None:
@@ -82,12 +63,12 @@ def _write_model_dir(path: Path) -> None:
     (path / "model.safetensors").write_bytes(b"weights")
 
 
-def _write_complete_checkpoint(path: Path, runtime: TorchRuntime | None = None) -> None:
+def _write_complete_checkpoint(path: Path) -> None:
     _write_model_dir(path)
     (path / "trainer_state.json").write_text("{}")
     (path / "optimizer.pt").write_bytes(b"optimizer")
     (path / "scheduler.pt").write_bytes(b"scheduler")
-    write_runtime_state(path, runtime or _runtime())
+    write_runtime_state(path, AMPERE)
 
 
 def test_latest_checkpoint_empty_dir(tmp_path: Path):
@@ -135,7 +116,7 @@ def test_final_model_path_uses_atomic_pointer(tmp_path: Path):
 
 
 def test_save_final_model_writes_versioned_final_and_pointer(tmp_path: Path):
-    save_final_model(_SaveModelTrainer(), tmp_path, _runtime())
+    save_final_model(_SaveModelTrainer(), tmp_path, AMPERE)
 
     final_path = final_model_path(tmp_path)
 
@@ -145,7 +126,7 @@ def test_save_final_model_writes_versioned_final_and_pointer(tmp_path: Path):
 
 
 def test_only_the_first_process_names_the_final_model(tmp_path: Path):
-    save_final_model(_SaveModelTrainer(rank=1), tmp_path, _runtime())
+    save_final_model(_SaveModelTrainer(rank=1), tmp_path, AMPERE)
 
     assert list(tmp_path.iterdir()) == []
 
@@ -153,23 +134,20 @@ def test_only_the_first_process_names_the_final_model(tmp_path: Path):
 def test_training_state_is_reset_when_hardware_atoms_or_ancestors_change(tmp_path: Path):
     model = _model_with_ancestors([[0], [1], [2], [3]], [10, 20, 30])
     model.save_pretrained(tmp_path)
-    write_runtime_state(tmp_path, _runtime())
+    write_runtime_state(tmp_path, AMPERE)
     write_atom_registry_snapshot(tmp_path, {"A": 7})
     concepts = model.model.embed.ancestor_concepts
 
-    assert why_reset_training_state(tmp_path, _runtime(), concepts, {"A": 7}) == []
-    assert why_reset_training_state(tmp_path, _runtime(bf16=False, fp16=True), concepts, {"A": 7}) == ["hardware"]
-    assert why_reset_training_state(tmp_path, _runtime(optim="adamw_torch"), concepts, {"A": 7}) == ["hardware"]
+    assert why_reset_training_state(tmp_path, AMPERE, concepts, {"A": 7}) == []
+    assert why_reset_training_state(tmp_path, VOLTA, concepts, {"A": 7}) == ["hardware"]
     # As many ancestors as before, but one is another concept.
     changed = torch.tensor([10, 20, 31])
-    assert why_reset_training_state(tmp_path, _runtime(), changed, {"A": 6, "B": 7}) == ["atom registry", "ancestors"]
+    assert why_reset_training_state(tmp_path, AMPERE, changed, {"A": 6, "B": 7}) == ["atom registry", "ancestors"]
 
 
 def test_training_args_use_wsd_and_cuda_gradient_checkpointing(tmp_path: Path):
-    runtime = _runtime()
-    args = build_training_args(tmp_path, runtime)
+    args = build_training_args(tmp_path, AMPERE)
 
-    assert gradient_checkpointing_enabled(runtime)
     from genterp.train import MAX_STEPS, WARMUP_STEPS, WSD_DECAY_STEPS
     assert args["lr_scheduler_type"] == "warmup_stable_decay"
     assert args["warmup_steps"] == WARMUP_STEPS
@@ -352,51 +330,49 @@ def test_a_loaded_model_is_the_saved_one(tmp_path: Path):
         assert [name for name in expected if not torch.equal(expected[name], found[name])] == []
 
 
-def test_trainer_keeps_lengths_on_host_for_attention_control_flow(tmp_path: Path):
-    runtime = TorchRuntime(
-        device=torch.device("meta"),
-        cuda_device_count=0,
-        cuda_name=None,
-        cuda_capability=None,
-        per_device_train_batch_size=1,
-        bf16=False,
-        fp16=False,
-        tf32=False,
-        torch_compile=False,
-        torch_compile_backend=None,
-        torch_compile_mode=None,
-        optim="adamw_torch",
-        use_data_parallel=False,
-        dataloader_num_workers=0,
-        dataloader_pin_memory=False,
-        dataloader_prefetch_factor=None,
-        auto_find_batch_size=False,
-    )
+class _Records:
+    """A woman with three events and a man with two."""
+
+    lengths = [3, 2]
+
+    def __len__(self) -> int:
+        return len(self.lengths)
+
+    def __getitem__(self, idx: int) -> dict:
+        n = self.lengths[idx]
+        return {
+            "sex": idx,
+            "static_atoms": [1],
+            "event_atoms": list(range(2, 2 + n)),
+            "event_ages": np.arange(1, 1 + n, dtype=np.float32) * 9000,
+            "event_values": np.full(n, np.nan, dtype=np.float32),
+            "event_groups": np.arange(n, dtype=np.int32),
+            "censor_age_days": 30000.0,
+        }
+
+
+def test_an_evaluation_logs_its_loss_the_parts_and_the_groups(tmp_path: Path):
     trainer = GenterpTrainer(
-        model=torch.nn.Linear(1, 1),
-        args=transformers.TrainingArguments(output_dir=str(tmp_path)),
-        runtime=runtime,
+        model=_tiny_genterp_model(8),
+        args=transformers.TrainingArguments(**build_training_args(tmp_path, TorchRuntime(torch.device("cpu")))),
+        eval_dataset=_Records(),
+        data_collator=collate,
     )
-    batch = {"event_atoms": torch.ones(2, 4), "length": torch.tensor([4, 2])}
+    trainer.evaluate()
 
-    prepared = trainer._prepare_input(batch)
+    logged = trainer.state.log_history[-1]
+    assert np.isfinite([logged["eval_loss"], logged["eval_time_nll"], logged["eval_mark_nll"]]).all()
+    assert (logged["eval_group_sex_female_n"], logged["eval_group_sex_male_n"]) == (1, 1)
+    groups = [logged[f"eval_group_sex_{sex}_time_nll"] for sex in ("female", "male")]
+    assert logged["eval_worst_group_time_nll"] >= max(groups)
 
-    assert prepared["event_atoms"].device == runtime.device
-    assert prepared["length"].device.type == "cpu"
 
+def test_one_process_keeps_its_batch_size_beside_other_gpus(tmp_path: Path):
+    args = transformers.TrainingArguments(output_dir=str(tmp_path), per_device_train_batch_size=3, use_cpu=True)
+    args._n_gpu = 4  # What transformers finds on a machine with four.
+    trainer = GenterpTrainer(model=torch.nn.Linear(1, 1), args=args)
 
-def test_dataloader_worker_thread_limits(monkeypatch):
-    set_threads = []
-    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
-    monkeypatch.setattr(torch, "set_num_threads", set_threads.append)
-
-    _limit_eval_worker(0)
-
-    assert set_threads == [1]
-    assert os.environ["OMP_NUM_THREADS"] == "1"
-    assert os.environ["OPENBLAS_NUM_THREADS"] == "1"
-    assert os.environ["MKL_NUM_THREADS"] == "1"
-    assert os.environ["NUMEXPR_NUM_THREADS"] == "1"
+    assert trainer._train_batch_size == trainer.args.train_batch_size == 3
 
 
 def test_compute_loss_works_through_distributed_wrapper(tmp_path: Path):

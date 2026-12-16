@@ -7,7 +7,7 @@ import torch
 from genterp import Genterp, GenterpConfig
 from genterp._synthetic import make_batch
 from genterp.progress import ProgressLogger, count_parameters
-from genterp.runtime import accelerator_label, configure_torch_runtime, move_batch_to_device
+from genterp.runtime import configure_torch_runtime, move_batch_to_device
 
 
 def main() -> None:
@@ -24,21 +24,14 @@ def main() -> None:
     has_mag[0] = False
     model.value_mod.set_stats(torch.zeros(n_atoms), torch.ones(n_atoms), has_mag)
 
-    opt = torch.optim.AdamW(
-        model.parameters(),
-        lr=3e-4,
-        betas=(0.9, 0.95),
-        fused=runtime.optim == "adamw_torch_fused",
-    )
-    amp_dtype = torch.bfloat16 if runtime.bf16 else torch.float16
-    use_amp = runtime.device.type == "cuda" and (runtime.bf16 or runtime.fp16)
-    scaler = torch.amp.GradScaler("cuda", enabled=runtime.fp16)
-    batch = make_batch(B=max(4, runtime.per_device_train_batch_size), M=4, T=24, n_atoms=n_atoms, seed=0)
+    opt = torch.optim.AdamW(model.parameters(), lr=3e-4, betas=(0.9, 0.95))
+    scaler = runtime.grad_scaler()
+    batch = make_batch(B=max(4, runtime.batch_size), M=4, T=24, n_atoms=n_atoms, seed=0)
     batch = move_batch_to_device(batch, runtime.device)
-    logger.log("model ready", f"device={accelerator_label(runtime)} params={count_parameters(model):,}")
+    logger.log("model ready", f"device={runtime} params={count_parameters(model):,}")
 
     for step in range(1, 101):
-        with torch.autocast(device_type=runtime.device.type, dtype=amp_dtype, enabled=use_amp):
+        with runtime.autocast():
             ld = model.loss(**batch)
         opt.zero_grad(set_to_none=True)
         scaler.scale(ld["loss"]).backward()

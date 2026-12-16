@@ -2,327 +2,71 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 
-from genterp.runtime import (
-    GIB,
-    TorchRuntime,
-    accelerator_label,
-    batch_size_for_cuda_memory,
-    configure_torch_runtime,
-    get_torch_runtime,
-)
+from genterp.runtime import TorchRuntime, configure_torch_runtime
+from genterp.train import build_training_args
+
+GIB = 1024**3
 
 
-def test_cuda_batch_size_scales_with_visible_memory():
-    assert batch_size_for_cuda_memory(12 * GIB) == 1
-    assert batch_size_for_cuda_memory(15 * GIB) == 2
-    assert batch_size_for_cuda_memory(20 * GIB) == 2
-    assert batch_size_for_cuda_memory(40 * GIB) == 4
-    assert batch_size_for_cuda_memory(64 * GIB) == 8
-    assert batch_size_for_cuda_memory(80 * GIB) == 16
-    assert batch_size_for_cuda_memory(180 * GIB) == 32
-
-
-def test_cuda_runtime_uses_all_homogeneous_bf16_devices(monkeypatch):
-    set_devices = []
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "device_count", lambda: 8)
-    monkeypatch.setattr(torch.cuda, "set_device", set_devices.append)
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda index: SimpleNamespace(
-            total_memory=180 * GIB,
-            name=f"accelerator-{index}",
-            major=9,
-            minor=0,
-            multi_processor_count=120,
-        ),
-    )
-    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
-
-    runtime = get_torch_runtime()
-
-    assert runtime.device.type == "cuda"
-    assert runtime.device.index == 0
-    assert runtime.cuda_device_count == 8
-    assert runtime.cuda_capability == (9, 0)
-    assert runtime.per_device_train_batch_size == 32
-    assert runtime.bf16
-    assert not runtime.fp16
-    assert runtime.tf32
-    assert runtime.torch_compile
-    assert runtime.torch_compile_mode == "max-autotune"
-    assert runtime.optim == "adamw_torch_fused"
-    assert runtime.use_data_parallel
-    assert set_devices == [0]
-    assert "visible_gpus=8" in accelerator_label(runtime)
-    assert "strategy=data_parallel" in accelerator_label(runtime)
-
-
-def test_cuda_runtime_respects_accelerate_local_rank(monkeypatch):
-    set_devices = []
-    monkeypatch.setenv("WORLD_SIZE", "4")
-    monkeypatch.setenv("LOCAL_RANK", "2")
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
-    monkeypatch.setattr(torch.cuda, "set_device", set_devices.append)
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda index: SimpleNamespace(
-            total_memory=64 * GIB,
-            name=f"accelerator-{index}",
-            major=8,
-            minor=0,
-            multi_processor_count=80,
-        ),
-    )
-    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
-
-    runtime = get_torch_runtime()
-
-    assert runtime.device == torch.device("cuda", 2)
-    assert not runtime.use_data_parallel
-    assert set_devices == [2]
-    assert "strategy=ddp" in accelerator_label(runtime)
-
-
-def test_cuda_runtime_uses_fp16_without_unsupported_newer_cuda_features(monkeypatch):
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
-    monkeypatch.setattr(torch.cuda, "set_device", lambda _: None)
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda _: SimpleNamespace(
-            total_memory=16 * GIB,
-            name="accelerator",
-            major=7,
-            minor=5,
-            multi_processor_count=40,
-        ),
-    )
-    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: False)
-
-    runtime = get_torch_runtime()
-
-    assert runtime.device.type == "cuda"
-    assert runtime.cuda_capability == (7, 5)
-    assert runtime.per_device_train_batch_size == 2
-    assert not runtime.bf16
-    assert runtime.fp16
-    assert not runtime.tf32
-    assert not runtime.torch_compile
-    assert runtime.torch_compile_mode is None
-    assert not runtime.use_data_parallel
-
-
-def test_cuda_runtime_survives_bf16_probe_failure(monkeypatch):
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
-    monkeypatch.setattr(torch.cuda, "set_device", lambda _: None)
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda _: SimpleNamespace(
-            total_memory=24 * GIB,
-            name="ampere-with-bad-driver-probe",
-            major=8,
-            minor=0,
-            multi_processor_count=80,
-        ),
-    )
-
-    def fail_bf16():
-        raise RuntimeError("driver probe failed")
-
-    monkeypatch.setattr(torch.cuda, "is_bf16_supported", fail_bf16)
-
-    runtime = get_torch_runtime()
-
-    assert not runtime.bf16
-    assert runtime.fp16
-    assert runtime.tf32
-
-
-def test_cuda_runtime_keeps_pre_tensor_core_devices_in_fp32(monkeypatch):
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
-    monkeypatch.setattr(torch.cuda, "set_device", lambda _: None)
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda _: SimpleNamespace(
-            total_memory=8 * GIB,
-            name="accelerator",
-            major=6,
-            minor=1,
-            multi_processor_count=20,
-        ),
-    )
-    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: False)
-
-    runtime = get_torch_runtime()
-
-    assert runtime.cuda_capability == (6, 1)
-    assert runtime.per_device_train_batch_size == 1
-    assert not runtime.bf16
-    assert not runtime.fp16
-    assert not runtime.tf32
-    assert not runtime.torch_compile
-    assert runtime.optim == "adamw_torch"
-
-
-def test_cuda_runtime_uses_property_fallbacks(monkeypatch):
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
-    monkeypatch.setattr(torch.cuda, "set_device", lambda _: None)
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda _: SimpleNamespace(
-            total_memory=20 * GIB,
-            name="capability-from-api",
-            multi_processor_count=24,
-        ),
-    )
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (7, 0))
-    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: False)
-
-    runtime = get_torch_runtime()
-
-    assert runtime.cuda_capability == (7, 0)
-    assert runtime.fp16
-    assert runtime.per_device_train_batch_size == 2
-
-
-def test_cuda_runtime_picks_best_visible_mixed_gpu(monkeypatch):
-    set_devices = []
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
-    monkeypatch.setattr(torch.cuda, "set_device", set_devices.append)
-    props = [
-        SimpleNamespace(total_memory=16 * GIB, name="small", major=7, minor=5, multi_processor_count=40),
-        SimpleNamespace(total_memory=180 * GIB, name="largest-newest", major=9, minor=0, multi_processor_count=120),
-        SimpleNamespace(total_memory=80 * GIB, name="large", major=8, minor=0, multi_processor_count=108),
-        SimpleNamespace(total_memory=24 * GIB, name="newer-small", major=8, minor=9, multi_processor_count=60),
+def _choose(monkeypatch: pytest.MonkeyPatch, *gpus: tuple[int, int, int]) -> TorchRuntime:
+    """The runtime on a machine with these GPUs: capability (two numbers) and GiB of memory."""
+    current = []
+    properties = [
+        SimpleNamespace(major=major, minor=minor, total_memory=gib * GIB)
+        for major, minor, gib in gpus
     ]
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda index: props[index],
-    )
-    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
-
-    runtime = get_torch_runtime()
-
-    assert runtime.device == torch.device("cuda", 1)
-    assert not runtime.use_data_parallel
-    assert set_devices == [1]
-    assert "strategy=single_gpu" in accelerator_label(runtime)
-
-
-def test_cuda_runtime_prefers_larger_fp16_device_over_smaller_fp16_device(monkeypatch):
-    set_devices = []
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "device_count", lambda: 3)
-    monkeypatch.setattr(torch.cuda, "set_device", set_devices.append)
-    props = [
-        SimpleNamespace(total_memory=8 * GIB, name="legacy", major=6, minor=1, multi_processor_count=20),
-        SimpleNamespace(total_memory=16 * GIB, name="compact-fp16", major=7, minor=5, multi_processor_count=40),
-        SimpleNamespace(total_memory=16 * GIB, name="wide-fp16", major=7, minor=0, multi_processor_count=80),
-    ]
-    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: props[index])
-    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: False)
-
-    runtime = get_torch_runtime()
-
-    assert runtime.device == torch.device("cuda", 2)
-    assert runtime.cuda_capability == (7, 0)
-    assert runtime.fp16
-    assert not runtime.use_data_parallel
-    assert set_devices == [2]
+    monkeypatch.setattr(torch.cuda, "get_device_properties", properties.__getitem__)
+    monkeypatch.setattr(torch.cuda, "set_device", current.append)
+    runtime = configure_torch_runtime()
+    assert current == [runtime.device.index]
+    return runtime
 
 
-def test_rocm_like_cuda_runtime_avoids_nvidia_only_options(monkeypatch):
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
-    monkeypatch.setattr(torch.cuda, "set_device", lambda _: None)
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda _: SimpleNamespace(
-            total_memory=64 * GIB,
-            name="rocm-accelerator",
-            major=9,
-            minor=0,
-            multi_processor_count=120,
-        ),
-    )
-    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
-    monkeypatch.setattr(torch.version, "hip", "6.0.0", raising=False)
-
-    runtime = get_torch_runtime()
-
-    assert runtime.bf16
-    assert not runtime.tf32
-    assert not runtime.torch_compile
-    assert runtime.optim == "adamw_torch"
+@pytest.mark.parametrize("gib, batch_size", [(12, 1), (15, 2), (23, 2), (40, 4), (64, 8), (80, 16), (180, 32)])
+def test_batch_size_grows_with_memory(gib: int, batch_size: int):
+    assert TorchRuntime(torch.device("cuda", 0), (8, 0), memory=gib).batch_size == batch_size
 
 
-def test_cuda_available_with_no_devices_falls_back_to_cpu(monkeypatch):
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
-    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
+@pytest.mark.parametrize("capability, precision, compile_mode, optim", [
+    ((6, 1), "fp32", None, "adamw_torch"),
+    ((7, 5), "fp16", None, "adamw_torch_fused"),
+    ((8, 0), "bf16", "reduce-overhead", "adamw_torch_fused"),
+    ((9, 0), "bf16", "max-autotune", "adamw_torch_fused"),
+])
+def test_a_gpu_gets_only_what_it_supports(monkeypatch, tmp_path, capability, precision, compile_mode, optim):
+    runtime = _choose(monkeypatch, (*capability, 24))
+    args = build_training_args(tmp_path, runtime)
 
-    runtime = get_torch_runtime()
+    assert runtime.precision == precision
+    assert (args["bf16"], args["fp16"]) == (precision == "bf16", precision == "fp16")
+    assert args["tf32"] == args["torch_compile"] == (compile_mode is not None)
+    assert args["torch_compile_mode"] == compile_mode
+    assert args["optim"] == optim
 
-    assert runtime.device.type == "cpu"
-    assert runtime.cuda_device_count == 0
+
+@pytest.mark.parametrize("rank, index", [(None, 0), ("0", 0), ("2", 2)])
+def test_each_process_of_accelerate_takes_its_own_gpu(monkeypatch, rank, index):
+    if rank is not None:
+        monkeypatch.setenv("LOCAL_RANK", rank)
+
+    runtime = _choose(monkeypatch, (8, 0, 80), (8, 0, 80), (7, 0, 16))
+
+    assert runtime.device == torch.device("cuda", index)
+    assert runtime.memory == (16 if index == 2 else 80)
 
 
-def test_mps_runtime_avoids_cuda_only_options(monkeypatch):
+@pytest.mark.parametrize("mps, device", [(True, "mps"), (False, "cpu")])
+def test_without_cuda(monkeypatch, tmp_path, mps, device):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: mps)
 
-    runtime = get_torch_runtime()
+    runtime = configure_torch_runtime()
+    args = build_training_args(tmp_path, runtime)
 
-    assert runtime.device.type == "mps"
-    assert not runtime.bf16
-    assert not runtime.fp16
-    assert not runtime.tf32
-    assert not runtime.torch_compile
-    assert runtime.optim == "adamw_torch"
-    assert not runtime.dataloader_pin_memory
-
-
-def test_configure_runtime_keeps_the_given_runtime(monkeypatch):
-    calls = []
-
-    runtime = TorchRuntime(
-        device=torch.device("cuda", 0),
-        cuda_device_count=1,
-        cuda_name="accelerator",
-        cuda_capability=(8, 0),
-        per_device_train_batch_size=2,
-        bf16=True,
-        fp16=False,
-        tf32=True,
-        torch_compile=True,
-        torch_compile_backend="inductor",
-        torch_compile_mode="reduce-overhead",
-        optim="adamw_torch_fused",
-        use_data_parallel=False,
-        dataloader_num_workers=2,
-        dataloader_pin_memory=True,
-        dataloader_prefetch_factor=4,
-        auto_find_batch_size=True,
-    )
-    monkeypatch.setattr(torch, "set_float32_matmul_precision", lambda value: calls.append(value))
-
-    configured = configure_torch_runtime(runtime)
-
-    assert configured is runtime
-    assert calls == ["high"]
+    assert runtime.device.type == device
+    assert not any(args[name] for name in ("bf16", "fp16", "tf32", "torch_compile", "dataloader_pin_memory"))
+    assert args["optim"] == "adamw_torch"

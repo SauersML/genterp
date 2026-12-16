@@ -1,246 +1,81 @@
-"""Torch accelerator/runtime selection."""
+"""Which device to run on, and how."""
 
 from __future__ import annotations
 
 import os
+from bisect import bisect
 from dataclasses import dataclass
 from typing import Any
 
 import torch
 
-GIB = 1024**3
-
 
 @dataclass(frozen=True)
 class TorchRuntime:
     device: torch.device
-    cuda_device_count: int
-    cuda_name: str | None
-    cuda_capability: tuple[int, int] | None
-    per_device_train_batch_size: int
-    bf16: bool
-    fp16: bool
-    tf32: bool
-    torch_compile: bool
-    torch_compile_backend: str | None
-    torch_compile_mode: str | None
-    optim: str
-    use_data_parallel: bool
-    dataloader_num_workers: int
-    dataloader_pin_memory: bool
-    dataloader_prefetch_factor: int | None
-    auto_find_batch_size: bool
+    capability: tuple[int, int] = (0, 0)  # Of a CUDA device: (8, 0) is Ampere, (9, 0) Hopper.
+    memory: float = 0.0  # Of a CUDA device, in GiB.
+    dataloader_num_workers: int = 0
+
+    def __str__(self) -> str:
+        if not self.is_cuda:
+            return str(self.device)
+        return f"{self.device} capability={self.capability[0]}.{self.capability[1]} memory={self.memory:.0f}GiB {self.precision}"
+
+    @property
+    def is_cuda(self) -> bool:
+        return self.device.type == "cuda"
+
+    @property
+    def is_ampere(self) -> bool:
+        """Or later: has bf16 and TF32, and gains from torch.compile."""
+        return self.capability >= (8, 0)
+
+    @property
+    def compile_mode(self) -> str | None:
+        return "max-autotune" if self.capability >= (9, 0) else "reduce-overhead" if self.is_ampere else None
+
+    @property
+    def precision(self) -> str:
+        return "bf16" if self.is_ampere else "fp16" if self.capability >= (7, 0) else "fp32"
+
+    @property
+    def batch_size(self) -> int:
+        """Subjects at a time, for training and for evaluation."""
+        return 2 ** bisect((14, 24, 48, 80, 120), self.memory) if self.is_cuda else 2 if self.device.type == "mps" else 1
+
+    @property
+    def pad_to_multiple_of(self) -> int | None:
+        """Tensor cores multiply blocks of 8."""
+        return 8 if self.precision != "fp32" else None
+
+    @property
+    def prefetch_factor(self) -> int | None:
+        return 4 if self.is_cuda else None
 
     def autocast(self) -> torch.autocast:
         """Mixed precision as in training, or full precision where the device has none."""
-        dtype = torch.bfloat16 if self.bf16 else torch.float16 if self.fp16 else None
+        dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": None}[self.precision]
         return torch.autocast(device_type=self.device.type, dtype=dtype, enabled=dtype is not None)
 
-
-def batch_size_for_cuda_memory(total_memory: int) -> int:
-    if total_memory < 14 * GIB:
-        return 1
-    if total_memory < 24 * GIB:
-        return 2
-    if total_memory < 48 * GIB:
-        return 4
-    if total_memory < 80 * GIB:
-        return 8
-    if total_memory < 120 * GIB:
-        return 16
-    return 32
+    def grad_scaler(self) -> torch.amp.GradScaler:
+        return torch.amp.GradScaler("cuda", enabled=self.precision == "fp16")
 
 
-def _cuda_bf16_supported() -> bool:
-    try:
-        return bool(torch.cuda.is_bf16_supported())
-    except (AttributeError, RuntimeError):
-        return False
-
-
-def _cuda_fp16_supported(capability: tuple[int, int]) -> bool:
-    return capability[0] >= 7
-
-
-def _cuda_backend_is_rocm() -> bool:
-    return bool(getattr(torch.version, "hip", None))
-
-
-def _cuda_bf16_runtime_supported(capability: tuple[int, int]) -> bool:
-    return capability[0] >= 8 and _cuda_bf16_supported()
-
-
-def _cuda_capability(index: int, props: Any) -> tuple[int, int]:
-    major = getattr(props, "major", None)
-    minor = getattr(props, "minor", None)
-    if major is not None and minor is not None:
-        return int(major), int(minor)
-    try:
-        capability = torch.cuda.get_device_capability(index)
-    except (AttributeError, RuntimeError):
-        return 0, 0
-    return int(capability[0]), int(capability[1])
-
-
-def _cuda_sm_count(props: Any) -> int:
-    return int(getattr(props, "multi_processor_count", 0))
-
-
-def _cuda_precision_tier(capability: tuple[int, int]) -> int:
-    if capability[0] >= 8:
-        return 2
-    if _cuda_fp16_supported(capability):
-        return 1
-    return 0
-
-
-def _cuda_score(index: int, props: Any) -> tuple[int, int, int, int]:
-    capability = _cuda_capability(index, props)
-    return _cuda_precision_tier(capability), int(getattr(props, "total_memory", 0)), _cuda_sm_count(props), -index
-
-
-def _cuda_devices_are_homogeneous(props: list[Any]) -> bool:
-    if len(props) < 2:
-        return False
-    first_capability = _cuda_capability(0, props[0])
-    first_memory = int(getattr(props[0], "total_memory", 0))
-    first_sms = _cuda_sm_count(props[0])
-    for index, item in enumerate(props[1:], start=1):
-        if _cuda_capability(index, item) != first_capability:
-            return False
-        memory = int(getattr(item, "total_memory", 0))
-        if abs(memory - first_memory) / max(first_memory, 1) > 0.05:
-            return False
-        sms = _cuda_sm_count(item)
-        if sms and first_sms and abs(sms - first_sms) / max(first_sms, 1) > 0.05:
-            return False
-    return True
-
-
-def _best_cuda_device(props: list[Any]) -> int:
-    return max(range(len(props)), key=lambda index: _cuda_score(index, props[index]))
-
-
-def _distributed_world_size() -> int:
-    try:
-        return int(os.environ.get("WORLD_SIZE", "1"))
-    except ValueError:
-        return 1
-
-
-def _distributed_local_rank() -> int | None:
-    raw = os.environ.get("LOCAL_RANK")
-    if raw is None:
-        return None
-    try:
-        return int(raw)
-    except ValueError:
-        return None
-
-
-def _cuda_dataloader_workers(active_device_count: int) -> int:
-    cpu_count = os.cpu_count() or 8
-    if active_device_count > 1:
-        return min(16, max(4, cpu_count // 2))
-    return min(8, max(2, cpu_count // 4))
-
-
-def _cuda_compile_supported(capability: tuple[int, int]) -> bool:
-    return capability[0] >= 8 and hasattr(torch, "compile") and not _cuda_backend_is_rocm()
-
-
-def _cuda_fused_optimizer_supported(capability: tuple[int, int]) -> bool:
-    return _cuda_fp16_supported(capability) and not _cuda_backend_is_rocm()
-
-
-def get_torch_runtime() -> TorchRuntime:
-    if torch.cuda.is_available():
-        device_count = torch.cuda.device_count()
-        if device_count <= 0:
-            return _non_cuda_runtime()
-        all_props = [torch.cuda.get_device_properties(index) for index in range(device_count)]
-        local_rank = _distributed_local_rank()
-        distributed = local_rank is not None and _distributed_world_size() > 1
-        use_data_parallel = False if distributed else _cuda_devices_are_homogeneous(all_props)
-        device_index = (local_rank % device_count) if distributed else 0 if use_data_parallel else _best_cuda_device(all_props)
-        torch.cuda.set_device(device_index)
-        props: Any = all_props[device_index]
-        capability = _cuda_capability(device_index, props)
-        name = str(getattr(props, "name", "CUDA"))
-        bf16 = _cuda_bf16_runtime_supported(capability)
-        fp16 = not bf16 and _cuda_fp16_supported(capability)
-        tf32 = capability[0] >= 8 and not _cuda_backend_is_rocm()
-        compile_model = _cuda_compile_supported(capability)
-        large_hopper = capability[0] >= 9
-        fused_optimizer = _cuda_fused_optimizer_supported(capability)
-        active_device_count = device_count if use_data_parallel else 1
-        return TorchRuntime(
-            device=torch.device("cuda", device_index),
-            cuda_device_count=device_count,
-            cuda_name=name,
-            cuda_capability=capability,
-            per_device_train_batch_size=batch_size_for_cuda_memory(int(getattr(props, "total_memory", 0))),
-            bf16=bf16,
-            fp16=fp16,
-            tf32=tf32,
-            torch_compile=compile_model,
-            torch_compile_backend="inductor" if compile_model else None,
-            torch_compile_mode="max-autotune" if large_hopper else "reduce-overhead" if compile_model else None,
-            optim="adamw_torch_fused" if fused_optimizer else "adamw_torch",
-            use_data_parallel=use_data_parallel,
-            dataloader_num_workers=_cuda_dataloader_workers(active_device_count),
-            dataloader_pin_memory=True,
-            dataloader_prefetch_factor=4,
-            auto_find_batch_size=True,
-        )
-
-    return _non_cuda_runtime()
-
-
-def _non_cuda_runtime() -> TorchRuntime:
-    mps = torch.backends.mps.is_available()
-    return TorchRuntime(
-        device=torch.device("mps" if mps else "cpu"),
-        cuda_device_count=0,
-        cuda_name=None,
-        cuda_capability=None,
-        per_device_train_batch_size=2 if mps else 1,
-        bf16=False,
-        fp16=False,
-        tf32=False,
-        torch_compile=False,
-        torch_compile_backend=None,
-        torch_compile_mode=None,
-        optim="adamw_torch",
-        use_data_parallel=False,
-        dataloader_num_workers=4 if mps else 2,
-        dataloader_pin_memory=False,
-        dataloader_prefetch_factor=2,
-        auto_find_batch_size=False,
-    )
-
-
-def configure_torch_runtime(runtime: TorchRuntime | None = None) -> TorchRuntime:
-    runtime = runtime or get_torch_runtime()
+def configure_torch_runtime() -> TorchRuntime:
+    """Describe the device of this process and make it torch's current one."""
     torch.set_float32_matmul_precision("high")
-    torch.backends.cuda.matmul.allow_tf32 = runtime.tf32
-    torch.backends.cudnn.allow_tf32 = runtime.tf32
-    torch.backends.cudnn.benchmark = runtime.device.type == "cuda"
-    return runtime
-
-
-def accelerator_label(runtime: TorchRuntime) -> str:
-    if runtime.device.type != "cuda":
-        return runtime.device.type
-    capability = runtime.cuda_capability or (0, 0)
-    if _distributed_world_size() > 1:
-        strategy = "ddp"
-    else:
-        strategy = "data_parallel" if runtime.use_data_parallel else "single_gpu"
-    return (
-        f"{runtime.device.type}:{runtime.device.index} {runtime.cuda_name} "
-        f"cc={capability[0]}.{capability[1]} visible_gpus={runtime.cuda_device_count} "
-        f"strategy={strategy}"
+    if not torch.cuda.is_available():
+        mps = torch.backends.mps.is_available()
+        return TorchRuntime(torch.device("mps" if mps else "cpu"), dataloader_num_workers=4 if mps else 2)
+    index = int(os.environ.get("LOCAL_RANK", 0))  # `accelerate launch` starts one process for each GPU.
+    torch.cuda.set_device(index)
+    gpu = torch.cuda.get_device_properties(index)
+    return TorchRuntime(
+        torch.device("cuda", index),
+        capability=(gpu.major, gpu.minor),
+        memory=gpu.total_memory / 1024**3,
+        dataloader_num_workers=min(8, max(2, (os.cpu_count() or 8) // 4)),
     )
 
 
