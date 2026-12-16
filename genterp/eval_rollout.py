@@ -12,25 +12,24 @@ analogue in the training objective.
 This module replaces that integral with the model's own generative dynamics:
 
   1. For every eligible subject, replicate the prefix to N parallel chains.
-  2. At each step every chain forwards the model over its current event
-     sequence to obtain a fresh ``h_last``, samples (Δt, mark) from the TPP
-     head, and appends the new event in place.
+  2. At each step every chain samples (Δt, mark) from the TPP head and
+     appends the event through the KV cache to obtain a fresh ``h_last``.
+     The first Δt is conditioned on exceeding the gap between the last
+     recorded event and the landmark, which is known to be event-free.
   3. A chain is "finished" once its cumulative simulated Δt exceeds the
      horizon. Risk-per-disease is the fraction of chains that hit the
      disease's atom set within the horizon.
+
+A chain also stops after ``max_steps`` events. For subjects with many events
+per year that happens long before the horizon, so the share of chains cut
+short is reported as ``unfinished_chain_frac``. A long-horizon C-index with a
+high share really measures a shorter window.
 
 Because the hidden state evolves as the model imagines events, the rollout
 naturally captures cascades (a sampled diagnosis early in the trajectory
 reshapes everything after it), competing risks (whichever disease the
 chain commits to first wins), and tail-of-time-density expressiveness
 that the analytic survival convolution can't reach.
-
-Cost
-----
-Each step does a full transformer forward over the extended prefix; no KV
-cache (yet). Practical settings: ``n_chains=64`` × ``max_steps≈80`` ×
-``n_subjects≈256`` runs in tens of minutes on a single GPU. Wider/longer
-runs are cheap to dial in via the CLI flags.
 
 Public API
 ----------
@@ -140,11 +139,13 @@ def _rollout_subject_batch(
     atom_to_disease: torch.Tensor,
     autocast_dtype: torch.dtype | None,
     device: torch.device,
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Run KV-cached rollouts for one subject mini-batch.
 
-    Returns risk shape ``(B, n_horizons, n_diseases)`` — risk per disease at
-    each of the supplied prediction-window lengths. The chain runs to the
+    Returns ``(risk, unfinished)``. ``risk`` has shape ``(B, n_horizons,
+    n_diseases)`` — risk per disease at each of the supplied prediction-window
+    lengths. ``unfinished`` (B,) is the share of each subject's chains that
+    ran out of steps before the longest horizon. The chain runs to the
     longest horizon; intermediate snapshots are captured cumulatively along
     the way, so the per-step cost is the same as a single-horizon rollout.
 
@@ -191,10 +192,11 @@ def _rollout_subject_batch(
     with ac_ctx:
         h_last, cache = decode_init(inner, expanded)
 
-    for _ in range(max_steps):
+    for step in range(max_steps):
         if finished.all():
             break
-        delta_t, mark = inner.tpp.sample(h_last.float())
+        observed_gap = landmark_age - last_event_age if step == 0 else None
+        delta_t, mark = inner.tpp.sample(h_last.float(), min_delta_t=observed_gap)
         delta_t = delta_t.clamp(min=1e-3)
         new_age = current_age + delta_t
 
@@ -232,7 +234,8 @@ def _rollout_subject_batch(
     # Restore caller's original horizon order.
     inverse = torch.empty_like(sort_idx)
     inverse[sort_idx] = torch.arange(n_horizons, device=device, dtype=torch.long)
-    return risk_sorted.index_select(dim=1, index=inverse)
+    unfinished = (~finished).view(B, n_chains).float().mean(dim=1)
+    return risk_sorted.index_select(dim=1, index=inverse), unfinished
 
 
 @torch.no_grad()
@@ -248,11 +251,12 @@ def score_rollout_risks(
     max_subjects: int = DEFAULT_MAX_SUBJECTS,
     horizon_years: tuple[float, ...] = HORIZON_YEARS,
     progress_every: int = 0,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, float]:
     """Score every eligible subject via rollouts at each requested horizon.
 
-    Returns ``(risks, used_mask)`` of shapes ``(n_subjects, n_horizons, n_diseases)``
-    and ``(n_subjects,)``. When ``max_subjects > 0`` only a longest-history
+    Returns ``(risks, used_mask, unfinished_frac)``; the arrays have shapes
+    ``(n_subjects, n_horizons, n_diseases)`` and ``(n_subjects,)``, and
+    ``unfinished_frac`` is the share of chains that hit ``max_steps`` first. When ``max_subjects > 0`` only a longest-history
     subsample is scored; the unused entries get risk NaN and
     ``used_mask=False`` and are skipped downstream by run_rollout_cindex.
     """
@@ -269,6 +273,7 @@ def score_rollout_risks(
             np.nan, dtype=np.float64,
         )
         used = np.zeros(n_subjects_total, dtype=bool)
+        unfinished = np.zeros(n_subjects_total, dtype=np.float64)
 
         if max_subjects > 0 and max_subjects < n_subjects_total:
             lengths = np.asarray([s.last_event_idx_local + 1 for s in cohort.subjects], dtype=np.int64)
@@ -293,7 +298,7 @@ def score_rollout_risks(
             batch_on_device = {
                 k: (v.to(device) if torch.is_tensor(v) else v) for k, v in batch.items()
             }
-            risk_b = _rollout_subject_batch(
+            risk_b, unfinished_b = _rollout_subject_batch(
                 model, batch_on_device,
                 n_chains=n_chains,
                 max_steps=max_steps,
@@ -306,6 +311,7 @@ def score_rollout_risks(
             indices = subject_order[cursor:cursor + B]
             risks[indices] = risk_b.cpu().numpy()
             used[indices] = True
+            unfinished[indices] = unfinished_b.cpu().numpy()
             cursor += B
             if progress_every and (batch_idx + 1) % progress_every == 0:
                 rate = cursor / max(time.time() - t0, 1e-6)
@@ -313,7 +319,7 @@ def score_rollout_risks(
     finally:
         if was_training:
             model.train()
-    return risks, used
+    return risks, used, float(unfinished[used].mean()) if used.any() else 0.0
 
 
 def run_rollout_cindex(
@@ -340,7 +346,7 @@ def run_rollout_cindex(
     the longest horizon for backwards compatibility with the existing JSON
     output and downstream tooling.
     """
-    risks, used = score_rollout_risks(
+    risks, used, unfinished_frac = score_rollout_risks(
         model, cohort,
         device=device, autocast_dtype=autocast_dtype,
         n_chains=n_chains, max_steps=max_steps,
@@ -351,7 +357,7 @@ def run_rollout_cindex(
 
     rng = np.random.default_rng(rng_seed)
     horizon_days = np.asarray([y * 365.25 for y in horizon_years], dtype=np.float64)
-    n_horizons = len(horizon_years)
+    longest = int(np.argmax(horizon_days))
     results: dict[str, dict[str, object]] = {}
     for d_idx, name in enumerate(cohort.disease_names):
         eligible_mask = used & (~cohort.prior_case[:, d_idx]) & cohort.sex_eligible[:, d_idx]
@@ -382,7 +388,7 @@ def run_rollout_cindex(
             })
 
         # Backward-compat top-level fields use the longest horizon.
-        top = per_horizon[-1] if per_horizon else {}
+        top = per_horizon[longest]
         events_observed = int(top.get("events", 0))  # type: ignore[arg-type]
         incidence = 100.0 * events_observed / n_eligible if n_eligible else 0.0
         results[name] = {
@@ -402,7 +408,6 @@ def run_rollout_cindex(
         float(m["c_index"]) for m in results.values()  # type: ignore[arg-type]
         if m["c_index"] is not None and int(m["events"]) >= MIN_EVENTS_FOR_C_SUMMARY  # type: ignore[arg-type]
     ]
-    _ = n_horizons  # silence unused-name lint; kept for clarity above
     if valid:
         results["__summary__"] = {
             "cindex_mean_well_powered": float(np.mean(valid)),
@@ -410,6 +415,7 @@ def run_rollout_cindex(
             "min_events_threshold": MIN_EVENTS_FOR_C_SUMMARY,
             "n_chains": n_chains,
             "max_steps": max_steps,
+            "unfinished_chain_frac": unfinished_frac,
         }
     return results
 
@@ -532,7 +538,8 @@ def main(argv: list[str] | None = None) -> None:
             f"  cindex_mean (≥{MIN_EVENTS_FOR_C_SUMMARY} events): "
             f"{summary['cindex_mean_well_powered']:.4f}  "
             f"over {summary['n_well_powered_diseases']} well-powered diseases  "
-            f"(n_chains={summary['n_chains']}, max_steps={summary['max_steps']})"
+            f"(n_chains={summary['n_chains']}, max_steps={summary['max_steps']}, "
+            f"{summary['unfinished_chain_frac']:.1%} of chains stopped before {max(HORIZON_YEARS):g}y)"
         )
 
     out_json = runs_dir / "cindex_rollout_results.json"

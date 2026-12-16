@@ -125,3 +125,37 @@ def test_time_density_and_survival_are_one_distribution():
 
     assert 0.05 < mass < 1.0
     assert mass == pytest.approx(surv[0] - surv[1], abs=2e-3)
+
+
+def test_sampling_past_an_event_free_gap_follows_the_conditional_law():
+    """If T ~ p(t | T > gap), then S(T) / S(gap) is uniform on (0, 1)."""
+    cfg = tiny_config(n_atoms=32)
+    torch.manual_seed(2)
+    model = Genterp(cfg).eval()
+    n, gap = 20_000, 2.0
+    hidden = torch.randn(1, cfg.dim).expand(n, -1)
+    delta, _ = model.tpp.sample(hidden, min_delta_t=torch.full((n,), gap))
+    log_w, mu, log_sigma = (p[0].detach().double() for p in model.tpp.time_params(hidden[:1]))
+
+    def survival(t: torch.Tensor) -> torch.Tensor:
+        z = (t.double().log().unsqueeze(-1) - mu) / log_sigma.exp()
+        return (log_w.exp() * torch.special.ndtr(-z)).sum(-1)
+
+    u = (survival(delta) / survival(torch.tensor([gap]))).sort().values
+    ks = (u - (torch.arange(n, dtype=torch.float64) + 0.5) / n).abs().max().item()
+
+    assert (delta >= gap * (1 - 1e-5)).all()
+    assert ks < 1.95 / n**0.5  # exceeded once in 1,000 draws of a correct sampler
+
+
+def test_sampling_past_a_gap_deep_in_the_tail_is_finite():
+    cfg = tiny_config(n_atoms=32)
+    model = Genterp(cfg).eval()
+    with torch.no_grad():
+        model.tpp.time_proj.weight.zero_()
+        model.tpp.time_proj.bias.zero_()
+        model.tpp.time_proj.bias[2 * cfg.n_time_mix :] = -5.0
+    delta, _ = model.tpp.sample(torch.zeros(64, cfg.dim), min_delta_t=torch.full((64,), 3000.0))
+
+    assert torch.isfinite(delta).all()
+    assert (delta >= 2999.0).all() and (delta < 3100.0).all()
