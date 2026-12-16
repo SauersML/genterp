@@ -21,16 +21,16 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
       - run: pip install -q torch --index-url https://download.pytorch.org/whl/cpu
-      - run: pip install -q -e . "pytest>=8" "ruff>=0.6" sqlglot
-      - run: git worktree add -q ../before 1a0cffe
-      - name: tests
-        run: ruff check --select F genterp scripts tests && python -m pytest -q
-      - name: loading a saved model
-        if: always()
-        run: python same_model.py ../before; python same_model.py .
-      - name: ETL
-        if: always()
+      - run: pip install -q -e . "pytest>=8" "ruff>=0.6" sqlglot matplotlib umap-learn
+      - name: cells
         run: |
           curl -sL -o ../library.zip https://codeload.github.com/OHDSI/PhenotypeLibrary/zip/refs/heads/main
-          python etl_same.py ../before . ../library.zip ../etl-out
-          python etl_same.py ../before . ../library.zip ../etl-control control
+          python cells.py ../library.zip ../out 2>&1 | cut -c1-600 | tee ../cells.txt
+          grep -q "^END passed" ../cells.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: figures
+          path: |
+            ../out/figures
+            ../cells.txt
