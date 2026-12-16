@@ -223,7 +223,7 @@ last = lambda k: k.split("/")[-1] if not k.split("/")[-1].isdigit() else "/".joi
 for word, a, b in (("only from the old code", old, new), ("only from the new code", new, old)):
     print(word, dict(Counter(re.sub(r"\d+", "N", k.split(" ")[0]) + " " + last(k) for k in a.keys() - b.keys()).most_common(60)))
 # Named on purpose: options that are written differently and do not change the training on a CPU.
-MEANT = re.compile(r"training_args\.bin .*/(label_names|_n_gpu|gradient_checkpointing_kwargs)(/|$)|genterp_runtime\.json ")
+MEANT = re.compile(r"training_args\.bin .*/(label_names|_n_gpu|gradient_checkpointing_kwargs|dataloader_prefetch_factor)(/|$)|genterp_runtime\.json ")
 # Averages of the logged loss parts: once in 32 bits and now in 64, so only their last digits may differ.
 PART = re.compile(r"/log_history/\d+/(eval_)?(time_nll|mark_nll|value_nll|value_nll_max|value_z_\w+|censor_nll|n_\w+|\w+_per_\w+|group_\S+|worst_group_time_nll)$")
 def near(a, b):
@@ -235,6 +235,8 @@ if not any(PART.search(k) for k in new): bad_parts = ["no logged averages"]
 else: bad_parts = []
 differ = sorted(k for k in (old.keys() & new.keys()) - unsteady - set(rounded) if old[k] != new[k])
 bad = [k for k in differ if not MEANT.search(k)] + bad_parts
+# Without workers torch reads None as 2.
+bad += [k for k in differ if "dataloader_prefetch_factor" in k and (old[k], new[k]) != ("2", "None")]
 print("different on purpose:", dict(Counter(f"{last(k)}: {old[k]} -> {new[k]}" for k in differ if MEANT.search(k))))
 evals = [v for k, v in new.items() if re.search(r"/log_history/\d+/eval_loss$", k)]
 print("validation losses logged, old and new code:", sum("/eval_loss" in k and "log_history" in k for k in old), len(evals), evals[:6])
@@ -286,6 +288,13 @@ for side, root in (("old", old_root), ("new", new_root)):
     skipped = "shape mismatch" in done.stdout + done.stderr
     print("   ", side, "code trained", "WITHOUT its ancestor table" if skipped else "with its ancestor table")
     if side == "new" and (skipped or done.returncode): bad.append("retired atom")
+# The new code evaluates the final model that the oldest code saved: the weights are the same, so must the results be.
+def after(side):
+    home = out / f"loaded-{side}"
+    shutil.copytree(out / f"two-{side}", home)
+    done = start(f"new code on the final model of the {side} code,", new_root, home, ["cindex"])
+    if done.returncode: print((done.stdout + done.stderr)[-3000:])
+    return {k: v for k, v in everything(home).items() if MADE in k and not done.returncode}
 # Two processes, as accelerate starts them on a machine with two GPUs, and one with the same data.
 oldest_root = Path(sys.argv[4]).resolve()
 two, watched = {}, {}
@@ -332,6 +341,11 @@ for side in ("oldest", "old"):
 alone = [k for k in two.get("one", {}) if "checkpoint-30/model.safetensors" in k and two["one"][k] != two.get("new", {}).get(k)]
 print("weights after 30 steps that differ between one process and two:", len(alone))
 if not alone: bad.append("two processes trained like one")
+loaded, own = after("oldest"), after("new")
+numbers = sum(bool(re.search(r"/c_index$", k)) and v != "None" for k, v in own.items())
+unlike = [k for k in loaded.keys() | own.keys() if loaded.get(k) != own.get(k)]
+print("results for the oldest and the new final model:", len(loaded), len(own), "values,", numbers, "C-indices,", len(unlike), "different", unlike[:5])
+if unlike or not numbers: bad.append("the final model of the oldest code")
 print("REASONS", bad)
 print("END", "failed" if bad else "passed")
 sys.exit(bool(bad))
