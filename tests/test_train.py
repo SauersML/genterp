@@ -512,3 +512,24 @@ def test_dataloader_worker_thread_limits(monkeypatch):
     assert os.environ["OPENBLAS_NUM_THREADS"] == "1"
     assert os.environ["MKL_NUM_THREADS"] == "1"
     assert os.environ["NUMEXPR_NUM_THREADS"] == "1"
+
+
+def test_compute_loss_works_through_distributed_wrapper(tmp_path: Path):
+    """run.sh launches DDP on multi-GPU boxes; the wrapper has no ``.loss``."""
+    from tests._factories import make_batch
+
+    model = _tiny_genterp_model(32)
+    trainer = GenterpTrainer(model=model, args=transformers.TrainingArguments(output_dir=str(tmp_path), use_cpu=True))
+    batch = make_batch(n_atoms=32)
+    torch.distributed.init_process_group(
+        "gloo", init_method=f"file://{tmp_path / 'rendezvous'}", rank=0, world_size=1
+    )
+    try:
+        wrapped = torch.nn.parallel.DistributedDataParallel(model, find_unused_parameters=True)
+        for _ in range(2):  # the second pass fails if gradients were not reduced in the first
+            trainer.compute_loss(wrapped, batch).backward()
+    finally:
+        torch.distributed.destroy_process_group()
+
+    assert model.model.embed.embedding.weight.grad.abs().sum() > 0
+    assert len(trainer._loss_accum_train["time_nll"]) == 2

@@ -258,9 +258,8 @@ class GenterpForCausalLM(transformers.PreTrainedModel):
             f"ckpt_atoms={len(checkpoint_registry):,} current_atoms={len(current_registry):,}"
         )
 
-    def forward(self, **batch: torch.Tensor) -> transformers.modeling_outputs.CausalLMOutput:
-        ld = self.model.loss(**batch)
-        return transformers.modeling_outputs.CausalLMOutput(loss=ld["loss"], logits=ld["loss"].detach().reshape(1))
+    def forward(self, **batch: torch.Tensor) -> dict[str, torch.Tensor]:
+        return self.model.loss(**batch)
 
     def _sync_config_from_model(self) -> None:
         self.model.cfg.n_ancestor_cols = int(self.model.embed.ancestor_ids.shape[1])
@@ -618,8 +617,13 @@ class GenterpTrainer(transformers.Trainer):
         `_loss_accum_train`, eval side into `_loss_accum_eval`, and `log()` averages
         whichever bucket matches the call.
         """
-        inner = model.model if hasattr(model, "model") else model
-        ld = inner.loss(**inputs)
+        distributed = isinstance(
+            getattr(model, "_orig_mod", model),
+            (torch.nn.parallel.DistributedDataParallel, torch.nn.DataParallel),
+        )
+        # Distributed wrappers only synchronize gradients (or scatter the
+        # batch) when they are called, and they do not expose ``.loss``.
+        ld = model(**inputs) if distributed else model.model.loss(**inputs)
         if not model.training:
             self._record_group_stratified(inputs, ld)
         bucket = self._loss_accum_train if model.training else self._loss_accum_eval
@@ -639,7 +643,9 @@ class GenterpTrainer(transformers.Trainer):
             tensor = ld.get(key)
             if tensor is None:
                 continue
-            bucket.setdefault(key, []).append(tensor.detach().float())
+            tensor = tensor.detach().float()
+            # DataParallel returns one value per device.
+            bucket.setdefault(key, []).append(tensor.max() if key.endswith("_max") else tensor.mean())
         loss = ld["loss"]
         if return_outputs:
             outputs = transformers.modeling_outputs.CausalLMOutput(loss=loss, logits=loss.detach().reshape(1))
@@ -1347,6 +1353,10 @@ def build_training_args(output_dir: str | Path, runtime: TorchRuntime) -> dict[s
         # save_safetensors removed in transformers 5.x — safetensors is the only format now.
         "auto_find_batch_size": runtime.auto_find_batch_size,
         "gradient_checkpointing": use_gradient_checkpointing,
+        # The value head and the ancestor table get no gradient in batches with
+        # no measured values or in flat-embedding mode. DDP errors on that
+        # unless told to look for unused parameters.
+        "ddp_find_unused_parameters": True,
     }
     if use_gradient_checkpointing:
         training_args["gradient_checkpointing_kwargs"] = {"use_reentrant": False}

@@ -395,7 +395,12 @@ def feature_to_output_attribution(
     mark_indices: Iterable[int] | torch.Tensor | None = None,
     time_indices: Iterable[int] | torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
-    """Exact gradient and activation-gradient attribution from CLT features to mark/time logits."""
+    """Linear attribution from CLT features to mark/time logits.
+
+    Gradients are exact with respect to the hidden state the heads read. The
+    final RMSNorm between the residual stream and that state is treated as the
+    identity, so these are direct effects up to the norm's per-token scale.
+    """
     features = clt.encode(pre_mlp.detach())
     hidden_ref = hidden.detach()
     mark_logits = tpp.mark_logits(hidden_ref, delta_t)
@@ -404,7 +409,7 @@ def feature_to_output_attribution(
     time_idx = _as_index_tensor(time_indices, torch.arange(time_logits.shape[-1], device=hidden.device), hidden.device)
 
     feature_effects = _feature_hidden_effects(clt, hidden_ref)
-    mark_weight = tpp.mark_out.weight.index_select(0, mark_idx).to(device=hidden.device, dtype=hidden.dtype)
+    mark_weight = tpp._output_weight().index_select(0, mark_idx).to(device=hidden.device, dtype=hidden.dtype)
     mark_hidden_grad = mark_weight @ tpp.mark_h_proj.weight.to(device=hidden.device, dtype=hidden.dtype)
     time_hidden_grad = tpp.time_proj.weight.index_select(0, time_idx).to(device=hidden.device, dtype=hidden.dtype)
     mark_grad_one = torch.einsum("lfd,md->lfm", feature_effects, mark_hidden_grad)
