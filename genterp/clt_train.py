@@ -29,7 +29,6 @@ from genterp.runtime import (
 from genterp.train import (
     GenterpForCausalLM,
     atomic_write_json,
-    ensure_loaded_ancestors,
     final_model_path,
     tensor_core_padding_multiple,
 )
@@ -425,15 +424,13 @@ def main(argv: list[str] | None = None) -> None:
     model_dir = Path(resolved)
 
     model = GenterpForCausalLM.from_pretrained(model_dir).to(runtime.device)
-    ancestor_source = ensure_loaded_ancestors(model, data_dir)
     model.eval()
     for param in model.parameters():
         param.requires_grad_(False)
     base = unwrap_genterp_model(model)
     setup.log(
         "load frozen Genterp model",
-        f"path={model_dir} layers={base.cfg.n_layers} dim={base.cfg.dim} params={count_parameters(model):,} "
-        f"ancestors={ancestor_source}",
+        f"path={model_dir} layers={base.cfg.n_layers} dim={base.cfg.dim} params={count_parameters(model):,}",
     )
 
     event_store = EventStore.from_parquet(data_dir / "events.parquet")

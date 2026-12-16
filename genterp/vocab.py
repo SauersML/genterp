@@ -8,6 +8,21 @@ from pathlib import Path
 PAD_ATOM_ID = 0
 FIRST_ATOM_ID = 1
 
+# Where an event comes from, the ``role`` column of events.parquet. If one atom has two
+# sources at one time, the lower number stays.
+ROLE_CONDITION = 0
+ROLE_PROCEDURE = 1
+ROLE_VISIT = 2
+ROLE_DEVICE = 3
+ROLE_DRUG_INGREDIENT = 4
+ROLE_MEASUREMENT = 5
+ROLE_OBSERVATION_QUESTION = 6
+ROLE_OBSERVATION_ANSWER = 7
+ROLE_OBSERVATION_STRING = 8
+ROLE_DEATH = 9
+ROLE_DEMOGRAPHIC_RACE = 10
+ROLE_DEMOGRAPHIC_ETHNICITY = 11
+
 
 def collapse_targets(
     own_counts: dict[str, int],
@@ -15,7 +30,16 @@ def collapse_targets(
     ancestors: dict[str, dict[str, int]],
     threshold: int = 500,
 ) -> dict[str, str]:
-    """Return ``source_code -> canonical_atom_code`` after hierarchical collapse."""
+    """Return ``{code: the code that stands for it}``.
+
+    ``coverage[c]`` counts the people with c or any descendant of c. It is fixed, so
+    a code with several parents is not counted twice, as it would be if counts were
+    passed up from child to parent.
+
+    A code that ``threshold`` people have stands for itself. Any other goes to the
+    ancestor with enough coverage that covers the fewest people, then the closest,
+    then the first by name. A code without such an ancestor is dropped.
+    """
     if threshold < 1:
         raise ValueError("threshold must be >= 1")
 
@@ -91,33 +115,3 @@ def materialize_atom_indices(targets: dict[str, str], registry: dict[str, int]) 
         suffix = f", +{len(missing) - 5} more" if len(missing) > 5 else ""
         raise ValueError(f"atom registry is missing canonical codes: {preview}{suffix}")
     return {code: registry[target] for code, target in targets.items()}
-
-
-def collapse_vocabulary(
-    own_counts: dict[str, int],
-    coverage: dict[str, int],
-    ancestors: dict[str, dict[str, int]],
-    threshold: int = 500,
-    atom_registry: dict[str, int] | None = None,
-) -> dict[str, int]:
-    """Roll rare cohort concepts up the IS-A DAG.
-
-    coverage[c] is the number of distinct patients with at least one event whose
-    concept is c or any descendant of c — a fixed quantity, computed once from
-    OMOP `concept_ancestor`, independent of which descendants end up in vocab.
-    Using coverage (not bottom-up rolling sums) avoids the multi-parent
-    double-counting that breaks greedy aggregation in a DAG.
-
-    For each cohort concept c:
-      - if own_counts[c] >= threshold, c is its own target
-      - else, among c's ancestors a with coverage[a] >= threshold, pick the one
-        minimizing (coverage[a], hops(c→a), a). Most-specific surviving
-        ancestor, deterministic tie-break.
-
-    Returns:
-      atom_idx[code] = dense atom in [1..V] of code's target
-    Codes with no eligible ancestor are absent (dropped).
-    """
-    targets = collapse_targets(own_counts, coverage, ancestors, threshold=threshold)
-    registry = build_atom_registry(targets.values(), atom_registry)
-    return materialize_atom_indices(targets, registry)

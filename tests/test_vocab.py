@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import pytest
 
-from genterp.vocab import build_atom_registry, collapse_targets, collapse_vocabulary, materialize_atom_indices
+from genterp.vocab import build_atom_registry, collapse_targets, materialize_atom_indices
+
+
+def collapse_vocabulary(own_counts, coverage, ancestors, threshold):
+    targets = collapse_targets(own_counts, coverage, ancestors, threshold=threshold)
+    return materialize_atom_indices(targets, build_atom_registry(targets.values()))
 
 
 def test_high_count_leaf_keeps_specificity():

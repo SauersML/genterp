@@ -15,18 +15,13 @@ import torch
 from torch.utils.data import Dataset
 
 from genterp.progress import ProgressLogger
+from genterp.vocab import ROLE_DEATH, ROLE_DEMOGRAPHIC_ETHNICITY, ROLE_DEMOGRAPHIC_RACE
 
 PAD_ATOM = 0
 WindowPolicy = Literal["last", "random", "mixed"]
 # "last" takes the most recent max_events, "random" a run of that length from
 # anywhere, "mixed" either of the two. Shorter records are kept whole.
 
-# As in scripts/aou_etl.py, which would bring in the BigQuery client.
-ROLE_UNKNOWN = 255  # sentinel for events.parquet predating the role column
-ROLE_DEATH = 9
-ROLE_DEMOGRAPHIC_RACE = 10
-ROLE_DEMOGRAPHIC_ETHNICITY = 11
-STATIC_ROLES = frozenset({ROLE_DEMOGRAPHIC_RACE, ROLE_DEMOGRAPHIC_ETHNICITY})
 
 
 def split_static_and_events(
@@ -36,14 +31,10 @@ def split_static_and_events(
 
     The single definition of "what is an event", shared by training, mark
     counts and the landmark evals. PAD atoms, rows before birth, and rows
-    after the day of death are not events. Files that predate the role column
-    use the legacy rule: anything in the first half day of life is static.
+    after the day of death are not events.
     """
     age_days = (times - float(birth_seconds)) / 86400.0
-    if roles.size and bool((roles == ROLE_UNKNOWN).all()):
-        is_static = age_days <= 0.5
-    else:
-        is_static = np.isin(roles, list(STATIC_ROLES))
+    is_static = np.isin(roles, (ROLE_DEMOGRAPHIC_RACE, ROLE_DEMOGRAPHIC_ETHNICITY))
     real = atoms != PAD_ATOM
     is_event = ~is_static & real & (age_days >= 0.0)
     death_times = times[roles == ROLE_DEATH]
@@ -175,11 +166,7 @@ class EventStore:
         time_seconds = column("time_seconds", pa.int32(), np.iinfo(np.int32))
         atom = column("atom", pa.uint16(), np.iinfo(np.uint16))
         value = pf.read(columns=["value"]).column("value").cast(pa.float32())
-        if "role" in pf.schema_arrow.names:
-            role = column("role", pa.uint8(), np.iinfo(np.uint8))
-        else:
-            # Files from before the role column stay usable without a new ETL run.
-            role = pa.chunked_array([pa.array(np.full(len(atom), ROLE_UNKNOWN, dtype=np.uint8))])
+        role = column("role", pa.uint8(), np.iinfo(np.uint8))
         logger.log("events loaded", f"path={path} rows={len(atom):,}")
         return cls(time_seconds=time_seconds, atom=atom, value=value, role=role)
 
@@ -206,7 +193,6 @@ class CohortDataset(Dataset):
         max_windows_per_subject: int = 1,
         same_time_shuffle: bool = False,
         event_drop_prob: float = 0.0,
-        temporal_ood: bool | None = None,
     ):
         if window_policy not in ("last", "random", "mixed"):
             raise ValueError("window_policy must be 'last', 'random', or 'mixed'")
@@ -228,39 +214,9 @@ class CohortDataset(Dataset):
         subjects = pl.read_parquet(data_dir / "subjects.parquet").sort("subject_id")
 
         if split is not None:
-            if "split" not in subjects.columns:
-                raise ValueError(
-                    f"subjects.parquet has no 'split' column; rerun aou_etl to materialize it (requested split={split!r})"
-                )
             subjects = subjects.filter(pl.col("split") == split)
             if subjects.height == 0:
-                # Older files have no validation split. The rule that assigns splits
-                # takes it out of the old train split and leaves the rest as it was.
-                from scripts.aou_etl import split_for_subject as _split_for_subject  # noqa: PLC0415
-                full_subjects = pl.read_parquet(data_dir / "subjects.parquet").sort("subject_id")
-                derived = (
-                    full_subjects
-                    .with_columns(
-                        pl.col("subject_id").map_elements(_split_for_subject, return_dtype=pl.Utf8).alias("_derived_split")
-                    )
-                    .filter(pl.col("_derived_split") == split)
-                    .drop("_derived_split")
-                )
-                if derived.height == 0:
-                    raise ValueError(f"no subjects in split={split!r}")
-                subjects = derived
-                logger.log(
-                    "fallback: derived split from subject_id (legacy subjects.parquet)",
-                    f"derived_subjects={subjects.height:,}",
-                )
-        if temporal_ood is not None:
-            if "temporal_ood" not in subjects.columns:
-                raise ValueError(
-                    "subjects.parquet has no 'temporal_ood' column; rerun aou_etl to materialize it"
-                )
-            subjects = subjects.filter(pl.col("temporal_ood") == bool(temporal_ood))
-            if subjects.height == 0:
-                raise ValueError(f"no subjects with temporal_ood={temporal_ood} in split={split!r}")
+                raise ValueError(f"no subjects in split={split!r}")
 
         self.split = split
         self.start = subjects["start"].to_numpy()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import os
 from pathlib import Path
 
@@ -7,7 +8,6 @@ import torch
 import transformers
 from transformers.trainer_pt_utils import LengthGroupedSampler
 
-from genterp.data import AtomVocab
 from genterp.runtime import TorchRuntime
 from genterp.train import (
     EVAL_STEPS,
@@ -20,16 +20,13 @@ from genterp.train import (
     _limit_eval_worker,
     build_training_args,
     checkpoint_is_complete,
-    checkpoint_matches_runtime,
-    checkpoint_n_atoms,
     checkpoint_runtime_state,
     final_model_path,
     gradient_checkpointing_enabled,
-    infer_atom_registry_from_vocab,
     latest_checkpoint,
-    load_model_state_from_dir,
-    model_dir_is_complete,
     save_final_model,
+    why_reset_training_state,
+    write_atom_registry_snapshot,
     write_runtime_state,
 )
 
@@ -115,18 +112,16 @@ def test_latest_checkpoint_ignores_partial_higher_step(tmp_path: Path):
     assert latest_checkpoint(tmp_path) == str(tmp_path / "checkpoint-2")
 
 
-def test_final_model_path_requires_saved_config(tmp_path: Path):
+def test_final_model_path_requires_config_and_weights(tmp_path: Path):
     assert final_model_path(tmp_path) is None
 
-    final = tmp_path / "final"
+    final = tmp_path / "final-1"
     final.mkdir()
-    assert final_model_path(tmp_path) is None
-
+    (tmp_path / "final_checkpoint.json").write_text('{"path": "final-1"}')
     (final / "config.json").write_text("{}")
     assert final_model_path(tmp_path) is None
 
     (final / "model.safetensors").write_bytes(b"weights")
-    assert model_dir_is_complete(final)
     assert final_model_path(tmp_path) == str(final)
 
 
@@ -156,27 +151,18 @@ def test_only_the_first_process_names_the_final_model(tmp_path: Path):
     assert list(tmp_path.iterdir()) == []
 
 
-def test_runtime_state_round_trips(tmp_path: Path):
-    runtime = _runtime()
-    write_runtime_state(tmp_path, runtime)
+def test_training_state_is_reset_when_hardware_atoms_or_ancestors_change(tmp_path: Path):
+    model = _tiny_genterp_model(n_atoms=8, n_ancestor_rows=3)
+    model.save_pretrained(tmp_path)
+    write_runtime_state(tmp_path, _runtime())
+    write_atom_registry_snapshot(tmp_path, {"A": 7})
+    cfg = model.model.cfg
 
-    assert checkpoint_runtime_state(tmp_path) is not None
-    assert checkpoint_matches_runtime(tmp_path, runtime)
-
-
-def test_runtime_state_detects_hardware_profile_change(tmp_path: Path):
-    write_runtime_state(tmp_path, _runtime(bf16=True, fp16=False))
-
-    assert not checkpoint_matches_runtime(tmp_path, _runtime(bf16=False, fp16=True))
-    assert not checkpoint_matches_runtime(tmp_path, _runtime(bf16=False, fp16=False, optim="adamw_torch"))
-
-
-def test_legacy_vocab_infers_atom_registry_for_resume():
-    vocab = AtomVocab({"A": 2, "B": 2, "C": 1, "missing": 0})
-
-    registry = infer_atom_registry_from_vocab(vocab)
-
-    assert registry == {"C": 1, "A": 2}
+    assert why_reset_training_state(tmp_path, _runtime(), cfg, {"A": 7}) == []
+    assert why_reset_training_state(tmp_path, _runtime(bf16=False, fp16=True), cfg, {"A": 7}) == ["hardware"]
+    assert why_reset_training_state(tmp_path, _runtime(optim="adamw_torch"), cfg, {"A": 7}) == ["hardware"]
+    changed = dataclasses.replace(cfg, n_ancestor_rows=4)
+    assert why_reset_training_state(tmp_path, _runtime(), changed, {"A": 6, "B": 7}) == ["atom registry", "number of ancestors"]
 
 
 def test_training_args_use_wsd_and_cuda_gradient_checkpointing(tmp_path: Path):
@@ -341,27 +327,6 @@ def test_ancestor_ids_persist_and_load_with_checkpoint_state():
     assert torch.equal(loaded.model.embed.ancestor_ids.cpu(), ancestor_ids)
 
 
-def test_missing_ancestor_ids_keeps_current_table_for_old_checkpoints():
-    model = _tiny_genterp_model(n_atoms=8, n_ancestor_rows=3)
-    ancestor_ids = torch.zeros(8, 2, dtype=torch.long)
-    ancestor_ids[1, 0] = 1
-    ancestor_ids[2, 1] = 3
-    model.model.embed.set_ancestor_ids(ancestor_ids)
-
-    old_state = {
-        key: value
-        for key, value in model.state_dict().items()
-        if key != "model.embed.ancestor_ids"
-    }
-    loaded = _tiny_genterp_model(n_atoms=8, n_ancestor_rows=3, n_ancestor_cols=2)
-    loaded.model.embed.set_ancestor_ids(ancestor_ids)
-
-    result = loaded.load_state_dict(old_state, strict=True)
-
-    assert result.missing_keys == []
-    assert torch.equal(loaded.model.embed.ancestor_ids.cpu(), ancestor_ids)
-
-
 def test_ancestor_ids_round_trip_through_save_pretrained(tmp_path: Path):
     model = _tiny_genterp_model(n_atoms=8, n_ancestor_rows=3)
     ancestor_ids = torch.zeros(8, 2, dtype=torch.long)
@@ -390,109 +355,6 @@ def test_a_checkpoint_with_fewer_atoms_keeps_the_current_ancestor_table():
 
     assert torch.equal(current.model.embed.ancestor_ids, ancestor_ids)
     assert current.model.embed.weight.shape == (9, current.model.cfg.dim)
-
-
-def test_old_checkpoint_without_ancestor_ids_loads_into_current_hierarchy():
-    old = _tiny_genterp_model(n_atoms=8, n_ancestor_rows=3)
-    old_state = old.state_dict()
-    old_state.pop("model.embed.ancestor_ids")
-
-    current = _tiny_genterp_model(n_atoms=8, n_ancestor_rows=3, n_ancestor_cols=2)
-    ancestor_ids = torch.zeros(8, 2, dtype=torch.long)
-    ancestor_ids[1, 0] = 1
-    ancestor_ids[2, 1] = 3
-    current.model.embed.set_ancestor_ids(ancestor_ids)
-
-    result = current.load_state_dict(old_state, strict=True)
-
-    assert result.missing_keys == []
-    assert current.model.embed.has_ancestors()
-    assert torch.equal(current.model.embed.ancestor_ids.cpu(), ancestor_ids)
-
-
-def test_warm_start_final_without_ancestor_ids_keeps_current_hierarchy(tmp_path: Path):
-    from safetensors.torch import save_file
-
-    old = _tiny_genterp_model(n_atoms=8, n_ancestor_rows=3)
-    old_state = {k: v.detach().clone() for k, v in old.state_dict().items()}
-    old_state.pop("model.embed.ancestor_ids")
-    old_state = {key: value.detach().clone() for key, value in old_state.items()}
-    save_file(old_state, str(tmp_path / "model.safetensors"))
-
-    current = _tiny_genterp_model(n_atoms=8, n_ancestor_rows=3, n_ancestor_cols=2)
-    ancestor_ids = torch.zeros(8, 2, dtype=torch.long)
-    ancestor_ids[1, 0] = 1
-    ancestor_ids[2, 1] = 3
-    current.model.embed.set_ancestor_ids(ancestor_ids)
-
-    load_model_state_from_dir(current, tmp_path)
-
-    assert current.model.embed.has_ancestors()
-    assert torch.equal(current.model.embed.ancestor_ids.cpu(), ancestor_ids)
-
-
-def test_checkpoint_n_atoms_reads_config(tmp_path: Path):
-    """checkpoint_n_atoms parses the saved HF config.json correctly so the
-    resume path can detect vocab growth without loading the full state dict."""
-    import json
-    ckpt = tmp_path / "checkpoint-1"
-    ckpt.mkdir()
-    (ckpt / "config.json").write_text(json.dumps({"genterp_cfg": {"n_atoms": 12345}}))
-    assert checkpoint_n_atoms(ckpt) == 12345
-
-    bad = tmp_path / "checkpoint-2"
-    bad.mkdir()
-    (bad / "config.json").write_text("not-json")
-    assert checkpoint_n_atoms(bad) is None
-
-    missing = tmp_path / "checkpoint-3"
-    missing.mkdir()
-    assert checkpoint_n_atoms(missing) is None
-
-
-def test_checkpoint_ancestor_rows_distinguishes_absent_from_unreadable(tmp_path: Path):
-    """checkpoint_ancestor_rows must distinguish three cases:
-      - parameter present  → returns row count (>=1)
-      - safetensors readable but parameter ABSENT → returns 0 sentinel
-      - safetensors not readable at all → returns -1 sentinel
-
-    The ABSENT vs UNREADABLE distinction is what fixes the pre-hierarchical
-    checkpoint resume crash: ABSENT means the live model has an
-    ancestor_embedding parameter the checkpoint's optimizer state doesn't,
-    so optimizer state must be rebuilt; UNREADABLE means we can't tell and
-    should be conservative.
-    """
-    from safetensors.torch import save_file
-
-    from genterp.train import (
-        _ANCESTOR_ROWS_ABSENT,
-        _ANCESTOR_ROWS_UNREADABLE,
-        checkpoint_ancestor_rows,
-    )
-
-    # Case 1: parameter present with 5 rows.
-    present = tmp_path / "ckpt-present"
-    present.mkdir()
-    save_file(
-        {"model.embed.ancestor_embedding.weight": torch.zeros(5, 8)},
-        str(present / "model.safetensors"),
-    )
-    assert checkpoint_ancestor_rows(present) == 5
-
-    # Case 2: safetensors readable, parameter absent — the
-    # pre-hierarchical checkpoint case that triggered the crash.
-    absent = tmp_path / "ckpt-absent"
-    absent.mkdir()
-    save_file(
-        {"model.embed.embedding.weight": torch.zeros(10, 8)},  # vocab only
-        str(absent / "model.safetensors"),
-    )
-    assert checkpoint_ancestor_rows(absent) == _ANCESTOR_ROWS_ABSENT
-
-    # Case 3: no safetensors file at all → unreadable.
-    unreadable = tmp_path / "ckpt-unreadable"
-    unreadable.mkdir()
-    assert checkpoint_ancestor_rows(unreadable) == _ANCESTOR_ROWS_UNREADABLE
 
 
 def test_trainer_keeps_lengths_on_host_for_attention_control_flow(tmp_path: Path):

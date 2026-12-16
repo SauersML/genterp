@@ -20,6 +20,7 @@ import numpy as np
 import psutil
 import torch
 import transformers
+from safetensors.torch import load_file
 from torch.utils.data import DataLoader, Dataset, IterableDataset, Subset
 from transformers import trainer as hf_trainer
 from transformers.trainer_pt_utils import LengthGroupedSampler
@@ -35,30 +36,6 @@ FINAL_POINTER_FILE = "final_checkpoint.json"
 ANCESTORS_FILE = "ancestors.npz"
 ATOM_REGISTRY_FILE = "atom_registry.json"
 CHECKPOINT_RE = re.compile(r"^checkpoint-(\d+)$")
-
-
-def _peek_ancestor_ids_cols(ckpt_dir: Path) -> int:
-    """Width of the saved ``ancestor_ids`` buffer, or 0 when it is absent or unreadable."""
-    safetensors_path = ckpt_dir / "model.safetensors"
-    if safetensors_path.is_file():
-        try:
-            from safetensors import safe_open
-            with safe_open(str(safetensors_path), framework="pt") as f:
-                if "model.embed.ancestor_ids" in f.keys():
-                    shape = f.get_slice("model.embed.ancestor_ids").get_shape()
-                    return int(shape[1]) if len(shape) >= 2 else 0
-        except Exception:
-            return 0
-    bin_path = ckpt_dir / "pytorch_model.bin"
-    if bin_path.is_file():
-        try:
-            state = torch.load(bin_path, map_location="cpu")
-            ids = state.get("model.embed.ancestor_ids")
-            if ids is not None and ids.ndim == 2:
-                return int(ids.shape[1])
-        except Exception:
-            return 0
-    return 0
 
 
 def _zero_non_finite(tensors: Iterable[tuple[str, torch.Tensor]], source: str) -> None:
@@ -133,29 +110,6 @@ class GenterpForCausalLM(transformers.PreTrainedModel):
         "model.value_mod.value_sigma",
         "model.value_mod.atom_has_mag",
     }
-
-    @classmethod
-    def from_pretrained(cls, pretrained_model_name_or_path, *args, **kwargs):
-        """Backfill ``n_ancestor_cols`` from the saved ``ancestor_ids`` buffer.
-
-        Checkpoints from before that field have the buffer but not its width in
-        ``config.json``, and transformers rejects the mismatch before loading.
-        """
-        if kwargs.get("config") is None:
-            config, _ = cls.config_class.from_pretrained(
-                pretrained_model_name_or_path,
-                return_unused_kwargs=True,
-            )
-            kwargs["config"] = config
-        else:
-            config = kwargs["config"]
-        cfg_dict = dict(getattr(config, "genterp_cfg", {}) or {})
-        if cfg_dict.get("n_ancestor_cols", 0) == 0:
-            saved_cols = _peek_ancestor_ids_cols(Path(pretrained_model_name_or_path))
-            if saved_cols > 0:
-                cfg_dict["n_ancestor_cols"] = saved_cols
-                config.genterp_cfg = cfg_dict
-        return super().from_pretrained(pretrained_model_name_or_path, *args, **kwargs)
 
     def __init__(self, config: GenterpHFConfig):
         super().__init__(config)
@@ -268,8 +222,8 @@ class RuntimeStateCallback(transformers.TrainerCallback):
 
     def on_save(self, args, state, control, **kwargs):
         checkpoint_dir = Path(args.output_dir) / f"checkpoint-{state.global_step}"
-        write_runtime_state(checkpoint_dir, self.runtime)
         write_atom_registry_snapshot(checkpoint_dir, self.atom_registry)
+        write_runtime_state(checkpoint_dir, self.runtime)  # Last, as it marks a complete checkpoint.
 
 
 class VerboseTrainerProgressCallback(transformers.TrainerCallback):
@@ -631,19 +585,11 @@ def latest_checkpoint(output_dir: str | Path) -> str | None:
 
 
 def final_model_path(output_dir: str | Path) -> str | None:
-    output_dir = Path(output_dir)
-    pointer = output_dir / FINAL_POINTER_FILE
-    if pointer.is_file():
-        try:
-            final_dir = output_dir / str(json.loads(pointer.read_text())["path"])
-        except (KeyError, TypeError, json.JSONDecodeError):
-            final_dir = output_dir / "final"
-        if model_dir_is_complete(final_dir):
-            return str(final_dir)
-    final_dir = output_dir / "final"
-    if model_dir_is_complete(final_dir):
-        return str(final_dir)
-    return None
+    pointer = Path(output_dir) / FINAL_POINTER_FILE
+    if not pointer.is_file():
+        return None
+    final_dir = pointer.parent / json.loads(pointer.read_text())["path"]
+    return str(final_dir) if model_dir_is_complete(final_dir) else None
 
 
 def runtime_state(runtime: TorchRuntime) -> dict[str, object]:
@@ -660,35 +606,6 @@ def runtime_state(runtime: TorchRuntime) -> dict[str, object]:
     }
 
 
-_ANCESTOR_ROWS_UNREADABLE = -1   # couldn't sniff the checkpoint at all
-_ANCESTOR_ROWS_ABSENT = 0        # checkpoint sniffed fine; the parameter just isn't there
-
-
-def checkpoint_ancestor_rows(path: str | Path) -> int:
-    """Rows of the checkpoint's ``embed.ancestor_embedding``: 1 in flat mode, more with a hierarchy.
-
-    ``_ANCESTOR_ROWS_ABSENT`` means a checkpoint from before that parameter: its
-    optimizer state has one parameter fewer than the model and cannot be loaded.
-    ``_ANCESTOR_ROWS_UNREADABLE`` tells nothing, so it is no reason for a reset.
-    """
-    try:
-        from safetensors import safe_open  # type: ignore[import-not-found]
-    except ModuleNotFoundError:
-        return _ANCESTOR_ROWS_UNREADABLE
-    weights = Path(path) / "model.safetensors"
-    if not weights.is_file():
-        return _ANCESTOR_ROWS_UNREADABLE
-    try:
-        with safe_open(str(weights), framework="pt") as f:  # type: ignore[no-untyped-call]
-            key = "model.embed.ancestor_embedding.weight"
-            keys = set(f.keys())
-            if key in keys:
-                return int(f.get_slice(key).get_shape()[0])
-            return _ANCESTOR_ROWS_ABSENT
-    except (OSError, ValueError):
-        return _ANCESTOR_ROWS_UNREADABLE
-
-
 def write_runtime_state(path: str | Path, runtime: TorchRuntime) -> None:
     atomic_write_json(Path(path) / RUNTIME_STATE_FILE, runtime_state(runtime))
 
@@ -703,24 +620,17 @@ def checkpoint_runtime_state(path: str | Path) -> dict[str, object] | None:
         return None
 
 
-def checkpoint_matches_runtime(path: str | Path, runtime: TorchRuntime) -> bool:
-    return checkpoint_runtime_state(path) == runtime_state(runtime)
-
-
-def checkpoint_n_atoms(path: str | Path) -> int | None:
-    """The checkpoint's vocabulary size, or None if unreadable.
-
-    The optimizer's moments fit only that size, so a change forces a reset.
-    """
-    cfg_path = Path(path) / "config.json"
-    if not cfg_path.is_file():
-        return None
-    try:
-        cfg = json.loads(cfg_path.read_text())
-        n = cfg.get("genterp_cfg", {}).get("n_atoms")
-        return int(n) if n is not None else None
-    except (json.JSONDecodeError, ValueError, TypeError):
-        return None
+def why_reset_training_state(
+    checkpoint: str | Path, runtime: TorchRuntime, cfg: GenterpConfig, atom_registry: dict[str, int]
+) -> list[str]:
+    """What changed since the checkpoint. Adam's moments fit only the parameters they were made for."""
+    saved_cfg = json.loads((Path(checkpoint) / "config.json").read_text())["genterp_cfg"]
+    changed = {
+        "hardware": checkpoint_runtime_state(checkpoint) != runtime_state(runtime),
+        "atom registry": load_atom_registry(Path(checkpoint) / ATOM_REGISTRY_FILE) != atom_registry,
+        "number of ancestors": saved_cfg["n_ancestor_rows"] != cfg.n_ancestor_rows,
+    }
+    return [name for name, differs in changed.items() if differs]
 
 
 def atomic_write_json(path: str | Path, data: dict[str, object]) -> None:
@@ -739,23 +649,7 @@ def load_atom_registry(path: str | Path) -> dict[str, int] | None:
     path = Path(path)
     if not path.is_file():
         return None
-    try:
-        registry = {str(code): int(atom) for code, atom in json.loads(path.read_text()).items()}
-    except (json.JSONDecodeError, TypeError, ValueError):
-        return None
-    validate_atom_registry(registry)
-    return registry
-
-
-def infer_atom_registry_from_vocab(vocab: AtomVocab) -> dict[str, int]:
-    """A registry for older ETL outputs, which have only vocab.json: one code stands for each atom."""
-    by_atom: dict[int, list[str]] = {}
-    for code, atom_id in vocab.code_to_atom.items():
-        atom = int(atom_id)
-        if atom <= 0:
-            continue
-        by_atom.setdefault(atom, []).append(str(code))
-    registry = {sorted(codes)[0]: atom for atom, codes in by_atom.items()}
+    registry = json.loads(path.read_text())
     validate_atom_registry(registry)
     return registry
 
@@ -768,24 +662,11 @@ def write_atom_registry_snapshot(path: str | Path, registry: dict[str, int] | No
 
 
 def load_model_state_from_dir(model: GenterpForCausalLM, path: str | Path) -> None:
-    path = Path(path)
-    safetensors_path = path / "model.safetensors"
-    pytorch_path = path / "pytorch_model.bin"
-    if safetensors_path.is_file():
-        from safetensors.torch import load_file
-        state_dict = load_file(str(safetensors_path), device="cpu")
-    elif pytorch_path.is_file():
-        state_dict = torch.load(pytorch_path, map_location="cpu")
-    else:
-        raise FileNotFoundError(f"no model weights found under {path}")
-    model.load_state_dict(state_dict, strict=False)
+    model.load_state_dict(load_file(Path(path) / "model.safetensors", device="cpu"), strict=False)
 
 
 def model_dir_is_complete(path: str | Path) -> bool:
-    path = Path(path)
-    return path.is_dir() and (path / "config.json").is_file() and (
-        (path / "model.safetensors").is_file() or (path / "pytorch_model.bin").is_file()
-    )
+    return all((Path(path) / name).is_file() for name in ("config.json", "model.safetensors"))
 
 
 def checkpoint_is_complete(path: str | Path) -> bool:
@@ -793,7 +674,7 @@ def checkpoint_is_complete(path: str | Path) -> bool:
     return (
         model_dir_is_complete(path)
         and (path / "trainer_state.json").is_file()
-        and ((path / "optimizer.pt").is_file() or (path / "optimizer.bin").is_file())
+        and (path / "optimizer.pt").is_file()
         and (path / "scheduler.pt").is_file()
         and checkpoint_runtime_state(path) is not None
     )
@@ -818,12 +699,7 @@ def save_final_model(
 
 
 def _load_ancestors(path: Path) -> tuple[torch.Tensor, int] | None:
-    """Read the optional hierarchical-embedding ancestor table from ETL.
-
-    Layout (produced by ``scripts/build_ancestors.py``):
-      - ``ancestor_ids`` : (n_atoms, max_anc) int64; row a is the ancestor-node
-        ids for atom a, right-padded with 0. Node id 0 means "no ancestor here".
-      - ``n_ancestor_rows`` : scalar int — distinct non-pad ancestor nodes.
+    """Read the table that ``scripts/build_ancestors.py`` describes, and its number of ancestors.
 
     Without the file the embedding stays flat. Ancestor vectors start at zero, so
     adding the table does not change the first output of a warm-started model.
@@ -831,36 +707,7 @@ def _load_ancestors(path: Path) -> tuple[torch.Tensor, int] | None:
     if not path.is_file():
         return None
     data = np.load(path, allow_pickle=False)
-    if "ancestor_ids" not in data.files or "n_ancestor_rows" not in data.files:
-        raise ValueError(f"ancestors file {path} is missing required keys")
-    ancestor_ids = torch.from_numpy(np.asarray(data["ancestor_ids"], dtype=np.int64))
-    n_ancestor_rows = int(np.asarray(data["n_ancestor_rows"]).item())
-    return ancestor_ids, n_ancestor_rows
-
-
-def ensure_loaded_ancestors(model: GenterpForCausalLM, etl_dir: Path) -> str:
-    """Ensure hierarchical checkpoints have their atom-to-ancestor lookup table."""
-    embed = model.model.embed
-    if model.model.cfg.n_ancestor_rows <= 0:
-        return "flat"
-    if embed.has_ancestors():
-        return "checkpoint"
-
-    path = etl_dir / ANCESTORS_FILE
-    loaded = _load_ancestors(path)
-    if loaded is None:
-        raise FileNotFoundError(
-            f"model config expects n_ancestor_rows={model.model.cfg.n_ancestor_rows}, "
-            f"but checkpoint has no ancestor_ids and {path} is missing"
-        )
-    ancestor_ids, n_ancestor_rows = loaded
-    if n_ancestor_rows != model.model.cfg.n_ancestor_rows:
-        raise ValueError(
-            f"{path} has n_ancestor_rows={n_ancestor_rows}, "
-            f"but model config expects {model.model.cfg.n_ancestor_rows}"
-        )
-    embed.set_ancestor_ids(ancestor_ids)
-    return str(path)
+    return torch.from_numpy(data["ancestor_ids"]), int(data["n_ancestor_rows"])
 
 
 def _load_value_stats(path: Path, vocab: AtomVocab, n_atoms: int | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -975,7 +822,7 @@ def main(argv: list[str] | None = None) -> None:
     vocab = AtomVocab(dict(json.loads((etl / "vocab.json").read_text())))
     current_atom_registry = load_atom_registry(etl / ATOM_REGISTRY_FILE)
     if current_atom_registry is None:
-        current_atom_registry = infer_atom_registry_from_vocab(vocab)
+        raise SystemExit(f"no {ATOM_REGISTRY_FILE} under {etl}; run scripts/aou_etl.py first")
     n_atoms = max(current_atom_registry.values(), default=0) + 1
     setup.log("vocabulary", f"mapped_codes={len(vocab.code_to_atom):,} registry_atoms={len(current_atom_registry):,} max_id={n_atoms - 1:,}")
 
@@ -1022,61 +869,18 @@ def main(argv: list[str] | None = None) -> None:
     )
 
     resume_checkpoint = latest_checkpoint(output_dir)
-    warm_start_path = final_model_path(output_dir) if resume_checkpoint is None else None
-    source_checkpoint_for_registry = resume_checkpoint or warm_start_path
-    checkpoint_atom_registry = (
-        load_atom_registry(Path(source_checkpoint_for_registry) / ATOM_REGISTRY_FILE)
-        if source_checkpoint_for_registry is not None else None
-    )
-    hardware_changed = resume_checkpoint is not None and not checkpoint_matches_runtime(resume_checkpoint, runtime)
-    ckpt_n_atoms = checkpoint_n_atoms(resume_checkpoint) if resume_checkpoint else None
-    vocab_changed = ckpt_n_atoms is not None and ckpt_n_atoms != cfg.n_atoms
-    registry_changed = bool(
-        source_checkpoint_for_registry is not None
-        and checkpoint_atom_registry is not None
-        and checkpoint_atom_registry != current_atom_registry
-    )
-    ckpt_ancestor_rows = (
-        checkpoint_ancestor_rows(resume_checkpoint)
-        if resume_checkpoint else _ANCESTOR_ROWS_UNREADABLE
-    )
-    target_ancestor_rows = target_n_ancestor_rows + 1
-    ancestors_changed = bool(
-        resume_checkpoint
-        and ckpt_ancestor_rows != _ANCESTOR_ROWS_UNREADABLE
-        and ckpt_ancestor_rows != target_ancestor_rows
-    )
-    # Adam's moments fit only the parameters they were made for.
-    reset_training_state = bool(
-        resume_checkpoint and (hardware_changed or vocab_changed or registry_changed or ancestors_changed)
-    )
-    setup.log(
-        "checkpoints",
-        f"resume_checkpoint={resume_checkpoint} warm_start_path={warm_start_path} "
-        f"reset_training_state={reset_training_state} hardware_changed={hardware_changed} "
-        f"vocab_changed={vocab_changed} (ckpt_n_atoms={ckpt_n_atoms} cur_n_atoms={cfg.n_atoms}) "
-        f"registry_changed={registry_changed} "
-        f"ancestors_changed={ancestors_changed} (ckpt_anc_rows={ckpt_ancestor_rows} cur_anc_rows={target_ancestor_rows})",
-    )
-
+    start_from = resume_checkpoint or final_model_path(output_dir)
+    reset_reasons = why_reset_training_state(resume_checkpoint, runtime, cfg, current_atom_registry) if resume_checkpoint else []
     model = GenterpForCausalLM(GenterpHFConfig(genterp_cfg=asdict(cfg)))
-    model.configure_atom_registry_remap(checkpoint_atom_registry, current_atom_registry)
-    if warm_start_path is not None:
-        load_model_state_from_dir(model, warm_start_path)
-        model_source = f"warm_start={warm_start_path}"
-    else:
-        model_source = "fresh_init" if resume_checkpoint is None else f"resume_weights_from={resume_checkpoint}"
-    if reset_training_state:
-        if hardware_changed:
-            reason = "hardware profile changed"
-        elif registry_changed:
-            reason = "atom registry changed"
-        elif ancestors_changed:
-            reason = "ancestor table shape changed"
-        else:
-            reason = f"vocab changed ({ckpt_n_atoms} -> {cfg.n_atoms} atoms)"
-        print(f"genterp train {reason}; resuming model weights (partial) and rebuilding optimizer state")
-    setup.log("model", f"{model_source} params={count_parameters(model):,}")
+    if start_from is not None:
+        model.configure_atom_registry_remap(load_atom_registry(Path(start_from) / ATOM_REGISTRY_FILE), current_atom_registry)
+        if resume_checkpoint is None:
+            load_model_state_from_dir(model, start_from)
+    setup.log(
+        "model",
+        f"params={count_parameters(model):,} start_from={start_from} resume={resume_checkpoint is not None} "
+        f"optimizer state reset for a new: {', '.join(reset_reasons) or None}",
+    )
 
     train_atom_counts = train_dataset.atom_counts(model.model.cfg.n_atoms)
     model.model.tpp.set_mark_noise_distribution(torch.from_numpy(train_atom_counts))
@@ -1117,7 +921,7 @@ def main(argv: list[str] | None = None) -> None:
         eval_dataset=eval_dataset,
         data_collator=data_collator,
         runtime=runtime,
-        reset_training_state_on_resume=reset_training_state,
+        reset_training_state_on_resume=bool(reset_reasons),
         cindex_cohort=cindex_cohort,
         callbacks=[RuntimeStateCallback(runtime, current_atom_registry), VerboseTrainerProgressCallback()],
     )
