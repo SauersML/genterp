@@ -1,350 +1,151 @@
-"""Paste into a notebook cell. Auto-finds the active Genterp run (full or
---tiny), prints key training diagnostics, plots loss curves, and dumps every
-event for 5 random subjects.
+"""Paste into a notebook cell: how the newest training run is doing, full or --tiny, and every
+event of a random subject as the model sees it.
 
-Uses only numpy + pyarrow + matplotlib (all already in the training env).
+It needs numpy, pyarrow and matplotlib, and asks BigQuery for the names of the concepts.
 """
 
 import json
+import os
 import re
 import time
 import xml.etree.ElementTree as ET
 from collections import defaultdict
 from pathlib import Path
 
+import matplotlib.pyplot as plt
 import numpy as np
 import pyarrow.parquet as pq
-import matplotlib.pyplot as plt
-from matplotlib.ticker import FuncFormatter, MaxNLocator
+from matplotlib.ticker import EngFormatter, MaxNLocator
 
-CKPT_RE = re.compile(r"^checkpoint-(\d+)$")
-RUN_DIRS = [Path.home() / "genterp" / "runs", Path.home() / "genterp" / "runs-tiny"]
-ETL_DIR = Path.home() / "genterp" / "etl"
-N_SAMPLE_SUBJECTS = 1
-# Seed from OS entropy so every cell run picks a different subject — pass an
-# int here if you want reproducibility.
-RNG_SEED = None
+N_SUBJECTS = 1
+SEED = None  # With a number, every run shows the same subjects.
+ROOT = Path.home() / "genterp"
 
-
-def latest_ckpt(d):
-    if not d.is_dir():
-        return None
-    cks = [p for p in d.iterdir() if p.is_dir() and CKPT_RE.match(p.name)]
-    return max(cks, key=lambda p: int(CKPT_RE.match(p.name).group(1))) if cks else None
-
-
-cands = [(d, latest_ckpt(d)) for d in RUN_DIRS]
-cands = [(d, c) for d, c in cands if c is not None]
-if not cands:
-    raise SystemExit(f"no checkpoints under {[str(d) for d in RUN_DIRS]}")
-run_dir, ckpt = max(cands, key=lambda dc: dc[1].stat().st_mtime)
-is_tiny = run_dir.name == "runs-tiny"
-fresh_min = (time.time() - ckpt.stat().st_mtime) / 60
-
-state = json.loads((ckpt / "trainer_state.json").read_text())
-rt = json.loads((ckpt / "genterp_runtime.json").read_text()) if (ckpt / "genterp_runtime.json").is_file() else {}
-history = state.get("log_history", [])
-train = [e for e in history if "loss" in e and "eval_loss" not in e]
-evals = [e for e in history if "eval_loss" in e]
+checkpoints = [
+    path for runs in ("runs", "runs-tiny") for path in (ROOT / runs).glob("checkpoint-*")
+    if re.fullmatch(r"checkpoint-\d+", path.name)
+]
+if not checkpoints:
+    raise SystemExit("no checkpoints under ~/genterp/runs or ~/genterp/runs-tiny")
+checkpoint = max(checkpoints, key=lambda path: path.stat().st_mtime)
+is_tiny = checkpoint.parent.name == "runs-tiny"
+state = json.loads((checkpoint / "trainer_state.json").read_text())
+train = [row for row in state["log_history"] if "loss" in row]
+evals = [row for row in state["log_history"] if "eval_loss" in row]
 
 
-def col(rows, k):
-    return np.array([r[k] for r in rows if k in r], dtype=float)
+def series(rows, name):
+    """The steps and the values of one logged number."""
+    return np.array([(row["step"], row[name]) for row in rows if name in row], dtype=float).reshape(-1, 2).T
 
 
-def steps(rows, k):
-    return np.array([r["step"] for r in rows if k in r], dtype=float)
-
-
-def ema(y, a=0.05):
-    if len(y) == 0:
-        return y
-    o = np.empty_like(y, dtype=float); o[0] = y[0]
+def smooth(y, alpha=0.05):
+    out = y.copy()
     for i in range(1, len(y)):
-        o[i] = a * y[i] + (1 - a) * o[i - 1]
-    return o
+        out[i] = alpha * y[i] + (1 - alpha) * out[i - 1]
+    return out
 
 
-step = int(state.get("global_step", 0))
-max_steps = int(state.get("max_steps", 0))
-pct = 100 * step / max(max_steps, 1)
-ys = col(train, "loss"); xs = steps(train, "loss")
-
-print("═" * 78)
-print(f"mode:        {'TINY' if is_tiny else 'FULL'}    {'ACTIVE' if fresh_min < 10 else f'idle {fresh_min:.0f}min'}")
-print(f"run dir:     {run_dir}")
-print(f"checkpoint:  {ckpt.name}    progress: {step:,}/{max_steps:,} ({pct:.1f}%)")
-if rt:
-    cc = rt.get("cuda_capability") or [None, None]
-    print(f"runtime:     {rt.get('device_type')}  cc={cc[0]}.{cc[1]}  {rt.get('precision')}  optim={rt.get('optim')}")
-print("─" * 78)
-if len(ys):
-    print(f"loss:        first={ys[0]:.4f}   last={ys[-1]:.4f}   best={ys.min():.4f}@step{int(xs[np.argmin(ys)]):,}   "
-          f"mean={ys.mean():.4f}   std={ys.std():.4f}")
-    recent = ys[-min(50, len(ys)):]
-    print(f"recent (last {len(recent)} logs): mean={recent.mean():.4f}  min={recent.min():.4f}  max={recent.max():.4f}")
-print("─" * 78)
-for k in ["loss", "time_nll", "mark_nll", "value_nll", "censor_nll",
-          "n_real", "n_censor", "n_mag", "grad_norm", "learning_rate"]:
-    vals = [r[k] for r in train[-50:] if k in r]
-    if vals:
-        v = np.asarray(vals, dtype=float)
-        print(f"  {k:14s} mean={v.mean():>12.5g}   min={v.min():>12.5g}   max={v.max():>12.5g}")
+minutes = (time.time() - checkpoint.stat().st_mtime) / 60
+print(f"{checkpoint}, {minutes:.0f} minutes old, step {state['global_step']:,} of {state['max_steps']:,}")
+print("runtime: " + "  ".join(
+    f"{name}={value}" for name, value in json.loads((checkpoint / "genterp_runtime.json").read_text()).items()))
+steps, loss = series(train, "loss")
+if len(loss):
+    print(f"loss: first {loss[0]:.4f}, last {loss[-1]:.4f}, best {loss.min():.4f} at step {steps[loss.argmin()]:,.0f}")
+print("\nlast 50 logs           mean          min          max")
+for name in ("loss", "time_nll", "mark_nll", "value_nll", "censor_nll", "n_real", "n_censor", "n_mag",
+             "grad_norm", "learning_rate"):
+    y = series(train[-50:], name)[1]
+    if len(y):
+        print(f"{name:14} {y.mean():12.5g} {y.min():12.5g} {y.max():12.5g}")
 if evals:
-    print("─" * 78)
-    e = evals[-1]
-    print(f"latest eval @ step {int(e.get('step', 0)):,}:  " +
-          "  ".join(f"{k}={v:.4f}" if isinstance(v, (int, float)) else f"{k}={v}"
-                    for k, v in sorted(e.items()) if k.startswith("eval")))
-print("─" * 78)
-n_cen = sum(1 for r in train if r.get("n_censor", 0) > 0)
-n_real = sum(1 for r in train if r.get("n_real", 0) > 0)
-n_mag = sum(1 for r in train if r.get("n_mag", 0) > 0)
-print(f"target coverage:  n_real>0 {n_real}/{len(train)}   n_mag>0 {n_mag}/{len(train)}   "
-      f"n_censor>0 {n_cen}/{len(train)}")
-if n_cen == 0 and len(train) > 0:
-    print("  WARNING: censor head never sees a target.")
-print("═" * 78 + "\n")
+    print("\nlatest evaluation: " + "  ".join(f"{name}={value}" for name, value in evals[-1].items()))
+if train and not any(row.get("n_censor", 0) for row in train):
+    print("WARNING: the censoring term never sees a target.")
 
-# ───────── plots ─────────
 plt.rcParams.update({
-    "figure.facecolor": "white", "axes.facecolor": "#fafafa",
-    "axes.edgecolor": "#cccccc", "axes.spines.top": False, "axes.spines.right": False,
-    "axes.grid": True, "grid.color": "#e6e6e6", "grid.linewidth": 0.7,
-    "axes.titleweight": "semibold", "axes.titlepad": 10,
-    "legend.frameon": False, "font.family": "DejaVu Sans",
+    "axes.facecolor": "#fafafa", "axes.edgecolor": "#cccccc", "axes.spines.top": False,
+    "axes.spines.right": False, "axes.grid": True, "grid.color": "#e6e6e6",
+    "axes.titlelocation": "left", "axes.titleweight": "semibold", "legend.frameon": False,
 })
-
-
-def stepfmt(x, _):
-    if x >= 1e6: return f"{x/1e6:.1f}M"
-    if x >= 1e3: return f"{x/1e3:.0f}k"
-    return f"{int(x)}"
-
-
 fig, axes = plt.subplots(2, 2, figsize=(14, 9), constrained_layout=True)
-
-ax = axes[0, 0]
-if len(ys):
-    ax.plot(xs, ys, color="#1f77b4", alpha=0.20, lw=0.8, label="train (raw)")
-    ax.plot(xs, ema(ys), color="#0a3d68", lw=2.2, label="train (EMA)")
-    cmin = np.minimum.accumulate(ys)
-    ax.plot(xs, cmin, color="#2ca02c", lw=1.2, ls=":", label="cumulative min")
-    imin = int(np.argmin(ys))
-    ax.plot(xs[imin], ys[imin], "v", color="#2ca02c", ms=11, mec="white", mew=1.2,
-            label=f"min={ys[imin]:.3f}")
-if evals:
-    ex, ey = steps(evals, "eval_loss"), col(evals, "eval_loss")
-    ax.plot(ex, ey, "o-", color="#d62728", lw=1.8, ms=7, mec="white", mew=1.2, label="eval")
-ax.set_title("Loss over time (symlog)", loc="left")
-ax.set_xlabel("step"); ax.set_ylabel("loss"); ax.legend(loc="best", ncol=2)
-# symlog: linear in [-1, 1], log outside. Total loss spans roughly [-15, +15]
-# with occasional spikes far above; pure log can't handle the negative values
-# that time_nll routinely produces.
-ax.set_yscale("symlog", linthresh=1.0)
-ax.axhline(0, color="#999", lw=0.5, ls="--", alpha=0.5)
-ax.xaxis.set_major_formatter(FuncFormatter(stepfmt)); ax.xaxis.set_major_locator(MaxNLocator(8))
-
-ax = axes[0, 1]
-for k, c in [("time_nll", "#1b9e77"), ("mark_nll", "#d95f02"),
-             ("value_nll", "#7570b3"), ("censor_nll", "#e7298a")]:
-    if any(k in r for r in train):
-        xk, yk = steps(train, k), col(train, k)
-        ax.plot(xk, yk, color=c, alpha=0.20, lw=0.8)
-        ax.plot(xk, ema(yk), color=c, lw=1.8, label=k.replace("_nll", ""))
-ax.axhline(0, color="#999", lw=0.6, ls="--")
-ax.set_title("Component NLLs (symlog)", loc="left")
-ax.set_xlabel("step"); ax.set_ylabel("nll"); ax.legend(loc="best", ncol=2)
-ax.set_yscale("symlog", linthresh=1.0)
-ax.xaxis.set_major_formatter(FuncFormatter(stepfmt)); ax.xaxis.set_major_locator(MaxNLocator(6))
-
-ax = axes[1, 0]
-if any("grad_norm" in r for r in train):
-    xk = steps(train, "grad_norm"); g = np.clip(col(train, "grad_norm"), 1e-3, None)
-    ax.semilogy(xk, g, color="#8c564b", alpha=0.20, lw=0.8)
-    ax.semilogy(xk, ema(g), color="#8c564b", lw=2.0)
-ax.set_title("Gradient norm (log)", loc="left")
-ax.set_xlabel("step"); ax.set_ylabel("‖g‖")
-ax.xaxis.set_major_formatter(FuncFormatter(stepfmt)); ax.xaxis.set_major_locator(MaxNLocator(6))
-ax.grid(which="both", color="#e6e6e6", lw=0.6)
-
-ax = axes[1, 1]
-if any("learning_rate" in r for r in train):
-    xk, yk = steps(train, "learning_rate"), col(train, "learning_rate")
-    ax.fill_between(xk, 0, yk, color="#666", alpha=0.12)
-    ax.plot(xk, yk, color="#666", lw=2.0)
-ax.set_title("Learning rate", loc="left")
-ax.set_xlabel("step"); ax.set_ylabel("lr")
-ax.ticklabel_format(axis="y", style="sci", scilimits=(-3, 3))
-ax.xaxis.set_major_formatter(FuncFormatter(stepfmt)); ax.xaxis.set_major_locator(MaxNLocator(6))
-
-fig.suptitle(f"Genterp — {ckpt.name}  ({'TINY' if is_tiny else 'FULL'}, step {step:,}/{max_steps:,})",
-             fontsize=14, fontweight="bold")
+for ax, names, title, scale in zip(
+    axes.flat,
+    (["loss"], ["time_nll", "mark_nll", "value_nll", "censor_nll"], ["grad_norm"], ["learning_rate"]),
+    ("Loss", "Parts of the loss", "Gradient norm", "Learning rate"),
+    ("symlog", "symlog", "log", "linear"),  # The time part is often below zero.
+    strict=True,
+):
+    for name in names:
+        x, y = series(train, name)
+        [line] = ax.plot(x, y, alpha=0.2, lw=0.8)
+        ax.plot(x, smooth(y), lw=2, color=line.get_color(), label=name)
+    ax.set(title=title, xlabel="step", yscale=scale)
+    ax.xaxis.set_major_formatter(EngFormatter(sep=""))
+    ax.xaxis.set_major_locator(MaxNLocator(6))
+axes[0, 0].plot(steps, np.minimum.accumulate(loss), lw=1.2, ls=":", label="lowest so far")
+axes[0, 0].plot(*series(evals, "eval_loss"), "o-", label="eval_loss")
+for ax in axes[0]:
+    ax.legend(ncol=2)
+fig.suptitle(f"{checkpoint.name}, {'tiny' if is_tiny else 'full'} model", fontsize=14, fontweight="bold")
 plt.show()
 
-# ───────── raw token streams (ALL events per subject) ─────────
-print("\n" + "═" * 78)
-print(f"RAW TOKEN STREAMS  —  {N_SAMPLE_SUBJECTS} random subjects, ALL events")
-print("═" * 78)
-try:
-    import os
-    vocab = json.loads((ETL_DIR / "vocab.json").read_text())
-    atom_to_codes = defaultdict(list)
-    for code, aid in vocab.items():
-        atom_to_codes[int(aid)].append(code)
-    for aid in atom_to_codes:
-        atom_to_codes[aid].sort()
-    # Pick ONE canonical label per atom — that's exactly how the model sees it
-    # (one integer per token). If N source codes collapsed to the same atom we
-    # show one of them; we DO NOT pretend the event row "is" all of them.
-    # Preference: highest-own-count code (the most common variant); fallback
-    # to alphabetically smallest. Load own_counts from cache when present.
-    own_by_code: dict[str, int] = {}
-    cache_glob = list((ETL_DIR / "cache").glob("*"))
-    own_caches = [d for d in cache_glob if ("tiny" in d.name) == is_tiny
-                  and (d / "concept_codes.json").is_file()]
-    if own_caches:
-        _oc_dir = max(own_caches, key=lambda d: d.stat().st_mtime)
-        _cc_pairs = json.loads((_oc_dir / "concept_codes.json").read_text())
-        _cid_to_code = {int(cid): str(code) for cid, code, *_ in _cc_pairs}
-        _own_files = sorted(_oc_dir.glob("own_counts-*.json"),
-                            key=lambda p: p.stat().st_mtime, reverse=True)
-        if _own_files:
-            # own_counts cache is a list of [cid, count] pairs (aou_etl.py:_cached_own_counts).
-            for cid, n in json.loads(_own_files[0].read_text()):
-                code = _cid_to_code.get(int(cid))
-                if code:
-                    own_by_code[code] = int(n)
-    atom_canonical: dict[int, tuple[str, int]] = {}  # atom_id -> (canonical_code, n_codes_in_atom)
-    for aid, codes in atom_to_codes.items():
-        if len(codes) == 1:
-            atom_canonical[aid] = (codes[0], 1)
-        else:
-            best = max(codes, key=lambda c: (own_by_code.get(c, 0), -ord(c[0]) if c else 0))
-            atom_canonical[aid] = (best, len(codes))
+# The records. An atom can stand for several codes; the most frequent of them names it.
+etl = ROOT / "etl"
+[*caches] = (path.parent for path in etl.glob("cache/*/concept_codes.json") if ("tiny" in path.parent.name) == is_tiny)
+cache = max(caches, key=lambda path: path.stat().st_mtime)
+concept_of = {code: concept for concept, code in json.loads((cache / "concept_codes.json").read_text())}
+counts = max(cache.glob("own_counts-*.json"), key=lambda path: path.stat().st_mtime)
+count_of = dict(json.loads(counts.read_text()))
+codes_of = defaultdict(list)
+for code, atom in sorted(json.loads((etl / "vocab.json").read_text()).items()):
+    codes_of[atom].append(code)
+main_code = {atom: max(codes, key=lambda code: count_of.get(concept_of.get(code), 0)) for atom, codes in codes_of.items()}
 
-    # Pick the subjects ONCE up front (single RNG draw). RNG_SEED=None pulls from
-    # OS entropy so every cell run lands on a fresh subject.
-    subj_table = pq.read_table(ETL_DIR / "subjects.parquet")
-    subj_rows = subj_table.to_pylist()
-    rng = np.random.default_rng(RNG_SEED)
-    pick_idx = rng.choice(len(subj_rows), size=min(N_SAMPLE_SUBJECTS, len(subj_rows)), replace=False)
-    picks = [subj_rows[int(i)] for i in pick_idx]
-    print(f"  RNG seed entropy={rng.bit_generator.state['state']['state'] & 0xFFFFFFFF:08x}  "
-          f"picked subject_ids={[p.get('subject_id', '?') for p in picks]}")
+subjects = pq.read_table(etl / "subjects.parquet")
+chosen = np.random.default_rng(SEED).choice(len(subjects), size=min(N_SUBJECTS, len(subjects)), replace=False)
+table = pq.read_table(etl / "events.parquet", columns=["time_seconds", "atom", "value"], memory_map=True)
+records = [
+    (subject, table.slice(subject["start"], subject["end"] - subject["start"] + 1).to_pylist())
+    for subject in subjects.take(chosen).to_pylist()
+]
 
-    # Read events once, memory-mapped; subsequent .slice() calls are O(1) on the chunked arrays.
-    events = pq.read_table(ETL_DIR / "events.parquet",
-                           columns=["time_seconds", "atom", "value"], memory_map=True)
-    e_time = events.column("time_seconds")
-    e_atom = events.column("atom")
-    e_value = events.column("value")
+name_of = {}
+if cdr := os.environ.get("WORKSPACE_CDR"):
+    from google.cloud import bigquery
 
-    # Resolve OMOP concept names so atoms read as e.g. "Aspirin 81 MG Oral Tablet"
-    # instead of "RxNorm/37418". concept_codes.json caches concept_id -> "VOCAB/CODE";
-    # we invert it, then query the OMOP `concept` table once for the names of every
-    # code that appears in the subjects already picked above.
-    code_to_name: dict[str, str] = {}
-    try:
-        cache_glob = list((ETL_DIR / "cache").glob("*"))
-        cache_dirs = [d for d in cache_glob
-                      if ("tiny" in d.name) == is_tiny and (d / "concept_codes.json").is_file()]
-        if cache_dirs:
-            cache_dir = max(cache_dirs, key=lambda d: d.stat().st_mtime)
-            cid_to_code = {int(cid): str(code)
-                           for cid, code, *_ in json.loads((cache_dir / "concept_codes.json").read_text())}
-            code_to_cid = {code: cid for cid, code in cid_to_code.items()}
-            cdr = os.environ.get("WORKSPACE_CDR")
-            if cdr:
-                from google.cloud import bigquery  # type: ignore
-                needed_atoms: set[int] = set()
-                for r in picks:
-                    needed_atoms.update(int(a) for a in
-                                        e_atom.slice(int(r["start"]),
-                                                     int(r["end"]) - int(r["start"]) + 1).to_pylist())
-                # Only look up the canonical code per atom — we'll only display that one.
-                needed_codes = {atom_canonical[a][0] for a in needed_atoms if a in atom_canonical}
-                # Synthetic codes look like 'LOINC/45401-7=str:94110' — also resolve
-                # the question half so we can show "Postal code [Location]" in the label.
-                for c in list(needed_codes):
-                    if "=str:" in c:
-                        needed_codes.add(c.partition("=str:")[0])
-                needed_cids = [code_to_cid[c] for c in needed_codes if c in code_to_cid]
-                if needed_cids:
-                    print(f"  resolving {len(needed_cids):,} concept names from BigQuery ({cdr})...")
-                    client = bigquery.Client()
-                    job = client.query(
-                        f"SELECT concept_id, concept_name FROM `{cdr}.concept` WHERE concept_id IN UNNEST(@ids)",
-                        job_config=bigquery.QueryJobConfig(
-                            query_parameters=[bigquery.ArrayQueryParameter("ids", "INT64", needed_cids)]
-                        ),
-                    )
-                    cid_to_name = {int(r["concept_id"]): str(r["concept_name"]) for r in job}
-                    for code, cid in code_to_cid.items():
-                        if cid in cid_to_name:
-                            code_to_name[code] = cid_to_name[cid]
-                    print(f"  resolved {len(code_to_name):,} concept names.")
-    except Exception as exc:
-        print(f"  (concept-name lookup skipped: {type(exc).__name__}: {exc})")
+    shown = {main_code[event["atom"]].partition("=str:")[0] for _, events in records for event in events}
+    ids = [concept_of[code] for code in shown if code in concept_of]
+    job = bigquery.Client().query(
+        f"SELECT concept_id, concept_name FROM `{cdr}.concept` WHERE concept_id IN UNNEST(@ids)",
+        job_config=bigquery.QueryJobConfig(query_parameters=[bigquery.ArrayQueryParameter("ids", "INT64", ids)]),
+    )
+    name_of = {row["concept_id"]: row["concept_name"] for row in job}
 
-    def _concept_for_atom(atom_id: int) -> str:
-        """One token = one atom. Returns a single human label for what the model sees.
 
-        Synthetic 'QUESTION_CODE=str:VALUE' codes (postal codes, free-text
-        survey answers — see scripts/aou_etl.py:_observation_string_value_events_sql)
-        are rendered as: 'QUESTION = QuestionName  ⟶ value="..."'.
-        """
-        if atom_id not in atom_canonical:
-            return f"atom={atom_id} (unknown — not in vocab)"
-        canon, n = atom_canonical[atom_id]
-        if "=str:" in canon:
-            question_code, _, value_string = canon.partition("=str:")
-            q_name = code_to_name.get(question_code)
-            head = f"{question_code} = {q_name}" if q_name else question_code
-            label = f'{head}  ⟶ value="{value_string}"'
-        else:
-            name = code_to_name.get(canon)
-            label = f"{canon} = {name}" if name else canon
-        if n > 1:
-            label += f"  (+{n - 1} rare codes collapsed into this atom)"
-        return label
+def label(atom):
+    # `LOINC/45401-7=str:94110` is a text answer to the question before the `=`.
+    code, _, answer = main_code[atom].partition("=str:")
+    text = " = ".join(filter(None, [code, name_of.get(concept_of.get(code))]))
+    if answer:
+        text += f', answer "{answer}"'
+    others = len(codes_of[atom]) - 1
+    return text + (f" (and {others} rare codes)" if others else "")
 
-    for row in picks:
-        s, e = int(row["start"]), int(row["end"])
-        n_ev = e - s + 1
-        sid = row.get("subject_id", "?")
-        sex = {0: "F", 1: "M"}.get(int(row.get("sex", -1)), "?")
-        birth_s = float(row.get("birth_seconds", 0))
-        censor_s = float(row.get("censor_seconds", 0))
-        split = row.get("split", "?")
-        times = e_time.slice(s, n_ev).to_pylist()
-        atoms = e_atom.slice(s, n_ev).to_pylist()
-        vals = e_value.slice(s, n_ev).to_pylist()
 
-        subject_el = ET.Element("subject", {
-            "id": str(sid),
-            "sex": sex,
-            "split": str(split),
-            "n_events": str(n_ev),
-            "age_at_censor_years": f"{(censor_s - birth_s) / 86400 / 365.25:.2f}",
-            "birth_seconds": str(int(birth_s)),
-            "censor_seconds": str(int(censor_s)),
+for subject, events in records:
+    birth = subject["birth_seconds"]
+    element = ET.Element("subject", {
+        "id": str(subject["subject_id"]), "sex": {0: "F", 1: "M"}.get(subject["sex"], "?"),
+        "split": subject["split"], "events": str(len(events)),
+        "age_at_end": f"{(subject['censor_seconds'] - birth) / 86400 / 365.25:.2f}",
+    })
+    for event in events:
+        value = {} if event["value"] is None or np.isnan(event["value"]) else {"value": f"{event['value']:.6g}"}
+        ET.SubElement(element, "event", {
+            "age_days": f"{(event['time_seconds'] - birth) / 86400:.3f}", "atom": str(event["atom"]),
+            **value, "concept": label(event["atom"]),
         })
-        for i in range(n_ev):
-            age_days = (float(times[i]) - birth_s) / 86400.0
-            atom_id = int(atoms[i])
-            val = vals[i]
-            attrs = {
-                "idx": str(i),
-                "age_days": f"{age_days:.3f}",
-                "atom": str(atom_id),
-            }
-            if val is not None and not (isinstance(val, float) and np.isnan(val)):
-                attrs["value"] = f"{float(val):.6g}"
-            attrs["concept"] = _concept_for_atom(atom_id)
-            ET.SubElement(subject_el, "event", attrs)
-        ET.indent(subject_el, space="  ")
-        print(ET.tostring(subject_el, encoding="unicode"))
-except Exception as exc:
-    print(f"  (failed to dump tokens: {type(exc).__name__}: {exc})")
-print("═" * 78)
+    ET.indent(element)
+    print(ET.tostring(element, encoding="unicode"))

@@ -1,515 +1,169 @@
-"""Paste into one notebook cell. Simple CLT-only artifact plots.
+"""Paste into a notebook cell: the training curves and the weights of the newest
+cross-layer transcoder (CLT), full or --tiny.
 
-This cell deliberately does not import genterp, transformers, datasets, or the
-Genterp model. It reads CLT artifacts directly:
-  runs[-tiny]/clt/*/clt_config.json
-  runs[-tiny]/clt/*/clt_training_state.json
-  runs[-tiny]/clt/*/clt_state.pt
-
-It plots:
-  1. artifact / metrics trend
-  2. node PCA and UMAP from learned CLT weights
-  3. decoder-mediated node graph
-  4. layer interaction heatmaps
-  5. top-node table and bar chart
+It reads the CLT's own files, and installs torch, scikit-learn and umap-learn if the
+notebook lacks them.
 """
 
+import importlib.util
 import json
-import re
 import subprocess
 import sys
+from itertools import combinations
 from pathlib import Path
+
+for module, package in (("torch", "torch"), ("sklearn", "scikit-learn"), ("umap", "umap-learn")):
+    if importlib.util.find_spec(module) is None:
+        subprocess.check_call([sys.executable, "-m", "pip", "install", package])
 
 import matplotlib.pyplot as plt
 import numpy as np
-
-
-def require(import_name, pip_name=None):
-    try:
-        return __import__(import_name)
-    except ModuleNotFoundError:
-        if pip_name is None:
-            raise
-        print(f"installing missing plotting dependency: {pip_name}")
-        subprocess.check_call([sys.executable, "-m", "pip", "install", pip_name])
-        return __import__(import_name)
-
-
-torch = require("torch", "torch")
-try:
-    from sklearn.decomposition import PCA
-    from sklearn.preprocessing import StandardScaler
-except ModuleNotFoundError:
-    require("sklearn", "scikit-learn")
-    from sklearn.decomposition import PCA
-    from sklearn.preprocessing import StandardScaler
-
-try:
-    from umap import UMAP
-except ModuleNotFoundError:
-    require("umap", "umap-learn")
-    from umap import UMAP
-
+import torch
 from matplotlib.patches import FancyArrowPatch
-from matplotlib.colors import TwoSlopeNorm
-from matplotlib.ticker import FuncFormatter, MaxNLocator
+from matplotlib.ticker import EngFormatter, MaxNLocator
+from sklearn.decomposition import PCA
+from sklearn.preprocessing import StandardScaler
+from umap import UMAP
 
-
-ARTIFACT_RE = re.compile(r"^(checkpoint|final)-(\d+)-[0-9a-f]+$")
-ROOT = Path.home() / "genterp"
-CLT_DIRS = [ROOT / "runs-tiny" / "clt", ROOT / "runs" / "clt"]
-EDGE_QUANTILE = 0.999
-EDGE_MIN_ALPHA = 0.10
-EDGE_MAX_ALPHA = 0.82
-EDGE_ALPHA_GAMMA = 1.7
-RNG_SEED = 7
+EDGE_QUANTILE = 0.999  # Of each pair of layers, the graph shows the strongest 0.1% of edges.
 EPS = 1e-12
-LAYER_COLORS = np.asarray(
-    [
-        "#2f6fbb",
-        "#c2413b",
-        "#2f8f5b",
-        "#8a5fbf",
-        "#c47a1f",
-        "#1f8a9b",
-        "#b23a7f",
-        "#6f6f2f",
-    ]
-)
+
+saved = [
+    path.parent
+    for runs in ("runs", "runs-tiny")
+    for path in (Path.home() / "genterp" / runs / "clt").glob("[cf]*-*/clt_state.pt")
+]
+if not saved:
+    raise SystemExit("no trained CLT under ~/genterp/runs/clt or ~/genterp/runs-tiny/clt")
+newest = max(saved, key=lambda path: path.stat().st_mtime)
+training = json.loads((newest / "clt_training_state.json").read_text())
+log = [json.loads(line) for line in (newest.parent / "clt_metrics.jsonl").read_text().splitlines()]
+log.sort(key=lambda row: row["step"])
+
+state = torch.load(newest / "clt_state.pt", map_location="cpu", weights_only=True)
+state = {name: value.float().numpy() for name, value in state.items()}
+encoder, decoder = state["enc_weight"], state["diag_W"]
+threshold = np.exp(state["log_threshold"])
+layers, features, dim = encoder.shape
+layer_of = np.repeat(np.arange(layers), features)
+encoder_norm = np.linalg.norm(encoder, axis=-1)
+decoder_norm = np.linalg.norm(decoder, axis=-1)
+alignment = np.sum(encoder * decoder, axis=-1) / np.maximum(encoder_norm * decoder_norm, EPS)
+
+print(newest)
+print(f"step {training['step']:,}, {layers} layers with {features} features, {dim} dimensions")
+settings = {"config": json.loads((newest / "clt_config.json").read_text()), **training}
+for title in ("config", "training_config", "runtime", "metrics"):
+    print(f"{title}: " + "  ".join(f"{name}={value}" for name, value in settings[title].items()))
+
+print("\nNodes with the largest decoder norm")
+print(f"{'node':>8} {'decoder':>10} {'encoder':>10} {'threshold':>10} {'cosine':>8}")
+for flat in np.argsort(-decoder_norm, axis=None)[:24]:
+    node = np.unravel_index(flat, decoder_norm.shape)
+    print(f"{f'L{node[0]}F{node[1]}':>8} {decoder_norm[node]:10.4g} {encoder_norm[node]:10.4g} "
+          f"{threshold[node]:10.4g} {alignment[node]:8.3f}")
+
+plt.rcParams.update({
+    "axes.facecolor": "#fafafa", "axes.edgecolor": "#cccccc", "axes.spines.top": False,
+    "axes.spines.right": False, "axes.grid": True, "grid.color": "#e6e6e6",
+    "axes.titlelocation": "left", "axes.titleweight": "semibold", "legend.frameon": False,
+})
 
 
-def step_fmt(x, _pos=None):
-    x = float(x)
-    if abs(x) >= 1_000_000:
-        return f"{x / 1_000_000:.1f}M"
-    if abs(x) >= 1_000:
-        return f"{x / 1_000:.0f}k"
-    return f"{x:.0f}"
-
-
-def read_json(path):
-    return json.loads(Path(path).read_text())
-
-
-def artifact_rows(clt_dir):
-    rows = []
-    if not clt_dir.is_dir():
-        return rows
-    for path in clt_dir.iterdir():
-        match = ARTIFACT_RE.match(path.name)
-        if not match or not path.is_dir():
-            continue
-        cfg_path = path / "clt_config.json"
-        train_path = path / "clt_training_state.json"
-        state_path = path / "clt_state.pt"
-        if not (cfg_path.is_file() and train_path.is_file() and state_path.is_file()):
-            continue
-        cfg = read_json(cfg_path)
-        train_state = read_json(train_path)
-        row = {
-            "kind": match.group(1),
-            "step": int(train_state.get("step", match.group(2))),
-            "mtime": path.stat().st_mtime,
-            "path": path,
-            "cfg": cfg,
-            "training_config": train_state.get("training_config") or {},
-            "runtime": train_state.get("runtime") or {},
-        }
-        for key, value in (train_state.get("metrics") or {}).items():
-            if isinstance(value, (int, float)):
-                row[key] = float(value)
-        rows.append(row)
-    rows.sort(key=lambda r: (r["step"], r["mtime"], r["path"].name))
-    return rows
-
-
-def metric_rows(clt_dir):
-    path = clt_dir / "clt_metrics.jsonl"
-    rows = []
-    if not path.is_file():
-        return rows
-    for line_no, line in enumerate(path.read_text().splitlines(), start=1):
-        if not line.strip():
-            continue
-        raw = json.loads(line)
-        row = {"line_no": line_no}
-        for key, value in raw.items():
-            if key in {"kind", "step"}:
-                row[key] = value
-            elif isinstance(value, (int, float)):
-                row[key] = float(value)
-        if "step" in row:
-            row["step"] = int(row["step"])
-            rows.append(row)
-    rows.sort(key=lambda r: (r["step"], r["line_no"]))
-    return rows
-
-
-def numeric_series(rows, key):
-    xs, ys = [], []
-    for row in rows:
-        if key in row:
-            xs.append(float(row["step"]))
-            ys.append(float(row[key]))
-    return np.asarray(xs), np.asarray(ys)
-
-
-def ema(y, alpha=0.18):
-    y = np.asarray(y, dtype=float)
-    if len(y) < 2:
-        return y
-    out = np.empty_like(y)
-    out[0] = y[0]
+def smooth(y, alpha=0.18):
+    out = y.copy()
     for i in range(1, len(y)):
         out[i] = alpha * y[i] + (1 - alpha) * out[i - 1]
     return out
 
 
-def standardize(x):
-    return StandardScaler().fit_transform(np.asarray(x, dtype=np.float32))
-
-
-def pca2(x):
-    x = np.asarray(x, dtype=np.float32)
-    if len(x) < 2:
-        return np.zeros((len(x), 2), dtype=np.float32), np.zeros(2)
-    model = PCA(n_components=2, random_state=RNG_SEED)
-    coords = model.fit_transform(standardize(x))
-    return coords, model.explained_variance_ratio_
-
-
-def umap2(x):
-    x = np.asarray(x, dtype=np.float32)
-    if len(x) < 4:
-        return np.zeros((len(x), 2), dtype=np.float32)
-    neighbors = min(30, max(2, len(x) - 1))
-    return UMAP(
-        n_components=2,
-        n_neighbors=neighbors,
-        min_dist=0.05,
-        metric="euclidean",
-        random_state=RNG_SEED,
-    ).fit_transform(standardize(x))
-
-
-def top_indices(values, k):
-    values = np.asarray(values).reshape(-1)
-    k = min(int(k), values.size)
-    if k <= 0:
-        return np.array([], dtype=int)
-    idx = np.argpartition(-values, k - 1)[:k]
-    return idx[np.argsort(-values[idx])]
-
-
-def strict_upper_pairs(n_layers):
-    return [(s, t) for s in range(n_layers) for t in range(s + 1, n_layers)]
-
-
-def decoder_block(state, pairs, diag_w, source_layer, target_layer):
-    if source_layer == target_layer:
-        return diag_w[source_layer]
-    pair_index = pairs.index((source_layer, target_layer))
-    if "off_blocks" in state:
-        return state["off_blocks"][pair_index].float().cpu().numpy()
-    return (
-        state["off_U"][pair_index].float().cpu().numpy()
-        @ state["off_V"][source_layer].float().cpu().numpy()
-    )
-
-
-def node_label(flat, n_features):
-    return f"L{int(flat) // n_features}F{int(flat) % n_features}"
-
-
-def layer_legend(ax, layers_present):
-    handles = []
-    for layer in sorted(set(int(x) for x in layers_present)):
-        handles.append(
-            plt.Line2D(
-                [0],
-                [0],
-                marker="o",
-                linestyle="",
-                markersize=7,
-                markerfacecolor=LAYER_COLORS[layer % len(LAYER_COLORS)],
-                markeredgecolor="white",
-                markeredgewidth=0.7,
-                label=f"layer {layer}",
-            )
-        )
-    ax.legend(handles=handles, title="CLT layer", loc="best")
-
-
-def choose_run():
-    candidates = [(path, artifact_rows(path)) for path in CLT_DIRS]
-    candidates = [(path, rows) for path, rows in candidates if rows]
-    if not candidates:
-        raise SystemExit(f"no CLT artifacts found under {[str(p) for p in CLT_DIRS]}")
-    return max(candidates, key=lambda item: item[1][-1]["mtime"])
-
-
-clt_dir, artifacts = choose_run()
-metrics = metric_rows(clt_dir)
-history = metrics if len(metrics) >= 2 else artifacts
-latest = artifacts[-1]
-cfg = latest["cfg"]
-tcfg = latest["training_config"]
-runtime = latest["runtime"]
-
-state = torch.load(latest["path"] / "clt_state.pt", map_location="cpu", weights_only=True)
-enc = state["enc_weight"].float().cpu().numpy()
-enc_bias = state.get("enc_bias")
-diag_w = state["diag_W"].float().cpu().numpy()
-dec_bias = state.get("dec_bias")
-theta = np.exp(state["log_threshold"].float().cpu().numpy())
-
-layers, n_features, dim = enc.shape
-pairs = strict_upper_pairs(layers)
-layer_id = np.repeat(np.arange(layers), n_features)
-
-enc_norm = np.linalg.norm(enc, axis=-1)
-dec_norm = np.linalg.norm(diag_w, axis=-1)
-alignment = np.sum(enc * diag_w, axis=-1) / np.maximum(enc_norm * dec_norm, EPS)
-theta_inv = 1.0 / np.sqrt(np.maximum(theta, EPS))
-
-if enc_bias is not None:
-    enc_bias_np = enc_bias.float().cpu().numpy()
-else:
-    enc_bias_np = np.zeros((layers, n_features), dtype=np.float32)
-
-node_features = np.column_stack(
-    [
-        np.log1p(enc_norm.reshape(-1)),
-        np.log1p(dec_norm.reshape(-1)),
-        np.log(np.maximum(theta.reshape(-1), EPS)),
-        alignment.reshape(-1),
-        enc_bias_np.reshape(-1),
-        layer_id / max(layers - 1, 1),
-    ]
-)
-node_pca, pca_var = pca2(node_features)
-node_umap = umap2(node_features)
-
-plt.rcParams.update(
-    {
-        "figure.facecolor": "white",
-        "axes.facecolor": "#fafafa",
-        "axes.edgecolor": "#cccccc",
-        "axes.spines.top": False,
-        "axes.spines.right": False,
-        "axes.grid": True,
-        "grid.color": "#e6e6e6",
-        "grid.linewidth": 0.7,
-        "axes.titleweight": "semibold",
-        "axes.titlepad": 9,
-        "legend.frameon": False,
-        "font.family": "DejaVu Sans",
-    }
-)
-
-print("=" * 96)
-print(f"clt dir:   {clt_dir}")
-print(f"artifact:  {latest['path'].name}    step={latest['step']:,}    artifacts={len(artifacts):,}    metric_rows={len(metrics):,}")
-print(
-    "config:    "
-    f"layers={layers} dim={dim} features/layer={n_features} "
-    f"rank={cfg.get('off_diagonal_rank')} sparsity_coef={cfg.get('sparsity_coef')}"
-)
-if tcfg:
-    print(
-        "training:  "
-        f"new_steps/run={tcfg.get('steps')} lr={tcfg.get('learning_rate')} "
-        f"tokens/chunk={tcfg.get('activation_batch_tokens')} eval_every={tcfg.get('eval_every')}"
-    )
-if runtime:
-    print(f"runtime:   {runtime.get('device_type')}:{runtime.get('device_index')} precision={runtime.get('precision')}")
-print("-" * 96)
-for key in ["loss", "recon", "sparsity", "n_active", "grad_norm", "eval_loss", "eval_recon", "eval_sparsity", "eval_n_active"]:
-    if key in latest:
-        print(f"{key:14s} {latest[key]:>12.6g}")
-print("=" * 96)
-
-print("\nCLT nodes with largest decoder norm")
-print(f"{'rank':>4s} {'node':>8s} {'dec_norm':>10s} {'enc_norm':>10s} {'theta':>10s} {'cos':>8s}")
-top_decoder_nodes = top_indices(dec_norm.reshape(-1), min(24, dec_norm.size))
-for rank, flat in enumerate(top_decoder_nodes, start=1):
-    layer = int(flat // n_features)
-    feature = int(flat % n_features)
-    print(
-        f"{rank:4d} {node_label(flat, n_features):>8s} {dec_norm[layer, feature]:10.4g} "
-        f"{enc_norm[layer, feature]:10.4g} {theta[layer, feature]:10.4g} "
-        f"{alignment[layer, feature]:8.3f}"
-    )
-
-
-# 1. Training / artifact trend. This always plots the best available history.
+# Training.
 fig, axes = plt.subplots(2, 2, figsize=(15, 9), constrained_layout=True)
-fig.suptitle("CLT Training", fontsize=14, fontweight="bold")
-
-for ax, keys, title, yscale in [
-    (axes[0, 0], ["recon", "loss", "eval_recon", "eval_loss"], "objective", "log"),
-    (axes[0, 1], ["n_active", "eval_n_active"], "active nodes", "linear"),
-    (axes[1, 0], ["sparsity", "eval_sparsity"], "sparsity pressure", "linear"),
-    (axes[1, 1], ["grad_norm"], "gradient norm", "log"),
-]:
-    for key in keys:
-        x, y = numeric_series(history, key)
-        if len(y) == 0:
-            continue
-        ax.plot(x, y, marker="o", lw=1.5, alpha=0.45, label=key)
-        if len(y) >= 8:
-            ax.plot(x, ema(y), lw=2.5)
-    ax.set_title(title.title(), loc="left")
-    ax.set_xlabel("CLT cumulative step")
-    ax.xaxis.set_major_formatter(FuncFormatter(step_fmt))
+for ax, names, title, scale in zip(
+    axes.flat,
+    (["recon", "loss", "eval_recon", "eval_loss"], ["n_active", "eval_n_active"],
+     ["sparsity", "eval_sparsity"], ["grad_norm"]),
+    ("Objective", "Active nodes", "Sparsity pressure", "Gradient norm"),
+    ("log", "linear", "linear", "log"),
+    strict=True,
+):
+    for name in names:
+        x, y = np.array([(row["step"], row[name]) for row in log if name in row]).reshape(-1, 2).T
+        [line] = ax.plot(x, y, marker="o", lw=1.5, alpha=0.45, label=name)
+        ax.plot(x, smooth(y), lw=2.5, color=line.get_color())
+    ax.set(title=title, xlabel="CLT step", yscale=scale)
+    ax.xaxis.set_major_formatter(EngFormatter(sep=""))
     ax.xaxis.set_major_locator(MaxNLocator(6))
-    if yscale == "log":
-        ax.set_yscale("log")
-    ax.legend(loc="best")
+    ax.legend()
 plt.show()
 
+# Nodes: a point for each feature, near those with similar weights.
+described = StandardScaler().fit_transform(np.column_stack([
+    np.log1p(encoder_norm).ravel(), np.log1p(decoder_norm).ravel(), np.log(threshold).ravel(),
+    alignment.ravel(), state["enc_bias"].ravel(), layer_of / max(layers - 1, 1),
+]))
+pca = PCA(n_components=2, random_state=7)
+by_pca = pca.fit_transform(described)
+by_umap = UMAP(n_neighbors=min(30, len(described) - 1), min_dist=0.05, random_state=7).fit_transform(described)
 
-# 2. Node geometry.
-node_size = np.full(layers * n_features, 34.0)
-layer_colors = LAYER_COLORS[layer_id % len(LAYER_COLORS)]
+
+def draw_umap(ax, title, alpha):
+    points = ax.scatter(*by_umap.T, c=np.log10(decoder_norm + EPS).ravel(), s=34, alpha=alpha,
+                        edgecolors="white", linewidths=0.25)
+    ax.set(title=title, xlabel="UMAP 1", ylabel="UMAP 2")
+    ax.figure.colorbar(points, ax=ax, label="log10 decoder norm")
+
+
 fig, axes = plt.subplots(1, 2, figsize=(16, 7), constrained_layout=True)
-fig.suptitle("CLT Nodes", fontsize=14, fontweight="bold")
-
-ax = axes[0]
-ax.scatter(
-    node_pca[:, 0],
-    node_pca[:, 1],
-    c=layer_colors,
-    s=node_size,
-    alpha=0.58,
-    edgecolors="white",
-    linewidths=0.35,
-)
-ax.set_title(f"PCA ({pca_var[0]:.1%}, {pca_var[1]:.1%})", loc="left")
-ax.set_xlabel("PC1")
-ax.set_ylabel("PC2")
-layer_legend(ax, layer_id)
-
-ax = axes[1]
-decoder_color = np.log10(dec_norm.reshape(-1) + EPS)
-sc = ax.scatter(
-    node_umap[:, 0],
-    node_umap[:, 1],
-    c=decoder_color,
-    s=node_size,
-    cmap="viridis",
-    alpha=0.72,
-    edgecolors="white",
-    linewidths=0.25,
-)
-ax.set_title("UMAP", loc="left")
-ax.set_xlabel("UMAP1")
-ax.set_ylabel("UMAP2")
-fig.colorbar(sc, ax=ax, label="log10 decoder norm")
+for layer in range(layers):
+    axes[0].scatter(*by_pca[layer_of == layer].T, s=34, alpha=0.58, label=f"layer {layer}",
+                    edgecolors="white", linewidths=0.35)
+explained = pca.explained_variance_ratio_
+axes[0].set(title=f"PCA ({explained[0]:.1%}, {explained[1]:.1%})", xlabel="PC 1", ylabel="PC 2")
+axes[0].legend()
+draw_umap(axes[1], "UMAP", alpha=0.72)
 plt.show()
 
-
-# 3. Decoder-mediated graph on UMAP.
+# Edges: what a feature writes into the features of later layers.
+layer_norm = np.diag(np.linalg.norm(decoder, axis=(1, 2)))
 edges = []
-for source_layer, target_layer in pairs:
-    block = decoder_block(state, pairs, diag_w, source_layer, target_layer)
-    scores = block @ enc[target_layer].T
-    strength = np.abs(scores)
-    max_strength = float(strength.max()) if strength.size else 0.0
-    if max_strength <= EPS:
+for pair, (source, target) in enumerate(combinations(range(layers), 2)):
+    if "off_blocks" in state:
+        written = state["off_blocks"][pair]
+    else:
+        written = state["off_U"][pair] @ state["off_V"][source]
+    layer_norm[source, target] = np.linalg.norm(written)
+    weight = written @ encoder[target].T
+    strength = np.abs(weight)
+    if strength.max() <= EPS:
         continue
-    cutoff = float(np.quantile(strength.reshape(-1), EDGE_QUANTILE))
-    source_features, target_features = np.where(strength >= cutoff)
-    for s_feat, t_feat in zip(source_features, target_features, strict=True):
-        s_flat = source_layer * n_features + s_feat
-        t_flat = target_layer * n_features + t_feat
-        importance = (strength[s_feat, t_feat] - cutoff) / max(max_strength - cutoff, EPS)
-        importance = float(np.clip(importance, 0.0, 1.0) ** EDGE_ALPHA_GAMMA)
-        edges.append((s_flat, t_flat, float(scores[s_feat, t_feat]), importance))
+    cutoff = np.quantile(strength, EDGE_QUANTILE)
+    for a, b in np.argwhere(strength >= cutoff):
+        importance = ((strength[a, b] - cutoff) / max(strength.max() - cutoff, EPS)) ** 1.7
+        edges.append((importance, source * features + a, target * features + b, weight[a, b]))
 
 fig, ax = plt.subplots(figsize=(12, 9), constrained_layout=True)
-graph_sc = ax.scatter(
-    node_umap[:, 0],
-    node_umap[:, 1],
-    c=decoder_color,
-    s=node_size,
-    cmap="viridis",
-    alpha=0.46,
-    edgecolors="white",
-    linewidths=0.25,
-)
-if edges:
-    for s_flat, t_flat, weight, importance in sorted(edges, key=lambda e: e[3]):
-        alpha = EDGE_MIN_ALPHA + (EDGE_MAX_ALPHA - EDGE_MIN_ALPHA) * importance
-        width = 0.45 + 3.2 * importance
-        mutation_scale = 11.0 + 17.0 * importance
-        color = "#c62828" if weight >= 0 else "#1565c0"
-        arrow = FancyArrowPatch(
-            posA=tuple(node_umap[s_flat]),
-            posB=tuple(node_umap[t_flat]),
-            arrowstyle="-|>",
-            mutation_scale=mutation_scale,
-            linewidth=width,
-            color=color,
-            alpha=alpha,
-            shrinkA=7.0,
-            shrinkB=7.0,
-            zorder=1,
-        )
-        ax.add_patch(arrow)
-fig.colorbar(graph_sc, ax=ax, label="log10 decoder norm")
-ax.set_title("Directed Edges", loc="left")
-ax.set_xlabel("node UMAP1")
-ax.set_ylabel("node UMAP2")
+draw_umap(ax, "Strongest edges to later layers (red: excites, blue: inhibits)", alpha=0.46)
+for importance, a, b, weight in sorted(edges):
+    ax.add_patch(FancyArrowPatch(
+        by_umap[a], by_umap[b], arrowstyle="-|>", mutation_scale=11 + 17 * importance,
+        linewidth=0.45 + 3.2 * importance, alpha=0.1 + 0.72 * importance,
+        color="#c62828" if weight >= 0 else "#1565c0", shrinkA=7, shrinkB=7, zorder=1,
+    ))
 plt.show()
 
-
-# 4. Layer interactions and node diagnostics.
-layer_interaction = np.zeros((layers, layers), dtype=np.float64)
-for source_layer in range(layers):
-    for target_layer in range(layers):
-        if target_layer < source_layer:
-            continue
-        block = decoder_block(state, pairs, diag_w, source_layer, target_layer)
-        layer_interaction[source_layer, target_layer] = np.linalg.norm(block)
-
+# Weights.
 fig, axes = plt.subplots(2, 2, figsize=(15, 10), constrained_layout=True)
-fig.suptitle("CLT Weights", fontsize=14, fontweight="bold")
-
-ax = axes[0, 0]
-im = ax.imshow(np.log10(dec_norm + EPS), aspect="auto", interpolation="nearest", cmap="magma")
-ax.set_title("Decoder Norm", loc="left")
-ax.set_xlabel("feature")
-ax.set_ylabel("layer")
-ax.set_yticks(np.arange(layers))
-fig.colorbar(im, ax=ax, label="log10 ||decoder||")
-
-ax = axes[0, 1]
-im = ax.imshow(np.log10(theta + EPS), aspect="auto", interpolation="nearest", cmap="viridis")
-ax.set_title("Threshold", loc="left")
-ax.set_xlabel("feature")
-ax.set_ylabel("layer")
-ax.set_yticks(np.arange(layers))
-fig.colorbar(im, ax=ax, label="log10 theta")
-
-ax = axes[1, 0]
-norm = TwoSlopeNorm(vcenter=0, vmin=-1, vmax=1)
-im = ax.imshow(alignment, aspect="auto", interpolation="nearest", cmap="coolwarm", norm=norm)
-ax.set_title("Encoder-Decoder Alignment", loc="left")
-ax.set_xlabel("feature")
-ax.set_ylabel("layer")
-ax.set_yticks(np.arange(layers))
-fig.colorbar(im, ax=ax, label="cosine")
-
-ax = axes[1, 1]
-im = ax.imshow(layer_interaction, aspect="equal", interpolation="nearest", cmap="Blues")
-ax.set_title("Layer Pair Strength", loc="left")
-ax.set_xlabel("target layer")
-ax.set_ylabel("source layer")
-ax.set_xticks(np.arange(layers))
-ax.set_yticks(np.arange(layers))
-for source_layer in range(layers):
-    for target_layer in range(layers):
-        ax.text(target_layer, source_layer, f"{layer_interaction[source_layer, target_layer]:.2g}", ha="center", va="center", fontsize=9)
-fig.colorbar(im, ax=ax, label="Frobenius norm")
+for ax, values, title, label, style in (
+    (axes[0, 0], np.log10(decoder_norm + EPS), "Decoder norm", "log10 norm", {"cmap": "magma"}),
+    (axes[0, 1], np.log10(threshold + EPS), "Threshold", "log10 threshold", {"cmap": "viridis"}),
+    (axes[1, 0], alignment, "Encoder and decoder", "cosine", {"cmap": "coolwarm", "vmin": -1, "vmax": 1}),
+    (axes[1, 1], layer_norm, "Decoder norm by pair of layers", "Frobenius norm", {"cmap": "Blues"}),
+):
+    image = ax.imshow(values, aspect="auto", interpolation="nearest", **style)
+    ax.set(title=title, xlabel="feature", ylabel="layer", yticks=range(layers))
+    fig.colorbar(image, ax=ax, label=label)
+axes[1, 1].set(xlabel="target layer", ylabel="source layer", xticks=range(layers))
+for (source, target), value in np.ndenumerate(layer_norm):
+    axes[1, 1].text(target, source, f"{value:.2g}", ha="center", va="center", fontsize=9)
 plt.show()
