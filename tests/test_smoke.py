@@ -236,7 +236,7 @@ def test_hierarchical_embedding_warm_start_is_bit_exact():
     ancestor_ids[2, 1] = 3
     ancestor_ids[7, 0] = 4
     ancestor_ids[12, 0] = 5
-    hier.set_ancestor_ids(ancestor_ids)
+    hier.set_ancestors(ancestor_ids, torch.arange(5))
 
     assert hier.has_ancestors()
     assert torch.equal(hier(atoms), flat_out)
@@ -280,7 +280,7 @@ def test_hierarchical_embedding_normalizes_by_sqrt_ancestor_count():
     ancestor_ids = torch.zeros(8, 4, dtype=torch.long)
     ancestor_ids[1, 0] = 1
     ancestor_ids[2] = torch.tensor([1, 2, 3, 4])
-    embed.set_ancestor_ids(ancestor_ids)
+    embed.set_ancestors(ancestor_ids, torch.arange(4))
 
     out = embed(torch.tensor([1, 2]))
 

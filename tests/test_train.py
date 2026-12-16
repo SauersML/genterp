@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import dataclasses
 import os
 from pathlib import Path
 
@@ -152,17 +151,18 @@ def test_only_the_first_process_names_the_final_model(tmp_path: Path):
 
 
 def test_training_state_is_reset_when_hardware_atoms_or_ancestors_change(tmp_path: Path):
-    model = _tiny_genterp_model(n_atoms=8, n_ancestor_rows=3)
+    model = _model_with_ancestors([[0], [1], [2], [3]], [10, 20, 30])
     model.save_pretrained(tmp_path)
     write_runtime_state(tmp_path, _runtime())
     write_atom_registry_snapshot(tmp_path, {"A": 7})
-    cfg = model.model.cfg
+    concepts = model.model.embed.ancestor_concepts
 
-    assert why_reset_training_state(tmp_path, _runtime(), cfg, {"A": 7}) == []
-    assert why_reset_training_state(tmp_path, _runtime(bf16=False, fp16=True), cfg, {"A": 7}) == ["hardware"]
-    assert why_reset_training_state(tmp_path, _runtime(optim="adamw_torch"), cfg, {"A": 7}) == ["hardware"]
-    changed = dataclasses.replace(cfg, n_ancestor_rows=4)
-    assert why_reset_training_state(tmp_path, _runtime(), changed, {"A": 6, "B": 7}) == ["atom registry", "number of ancestors"]
+    assert why_reset_training_state(tmp_path, _runtime(), concepts, {"A": 7}) == []
+    assert why_reset_training_state(tmp_path, _runtime(bf16=False, fp16=True), concepts, {"A": 7}) == ["hardware"]
+    assert why_reset_training_state(tmp_path, _runtime(optim="adamw_torch"), concepts, {"A": 7}) == ["hardware"]
+    # As many ancestors as before, but one is another concept.
+    changed = torch.tensor([10, 20, 31])
+    assert why_reset_training_state(tmp_path, _runtime(), changed, {"A": 6, "B": 7}) == ["atom registry", "ancestors"]
 
 
 def test_training_args_use_wsd_and_cuda_gradient_checkpointing(tmp_path: Path):
@@ -226,7 +226,6 @@ def _tiny_genterp_model(
     n_atoms: int,
     *,
     n_ancestor_rows: int = 0,
-    n_ancestor_cols: int = 0,
 ) -> GenterpForCausalLM:
     cfg_dict = {
         "n_atoms": n_atoms,
@@ -238,7 +237,6 @@ def _tiny_genterp_model(
         "n_time_mix": 2,
         "time_phi_dim": 4,
         "n_ancestor_rows": n_ancestor_rows,
-        "n_ancestor_cols": n_ancestor_cols,
     }
     return GenterpForCausalLM(GenterpHFConfig(genterp_cfg=cfg_dict))
 
@@ -276,7 +274,7 @@ def test_load_state_dict_remaps_vocab_rows_by_atom_registry(capsys):
     assert emb_key not in set(result.missing_keys)
     captured = capsys.readouterr().out
     assert "[warm-start]" in captured
-    assert "registry-remapped" in captured
+    assert "embedding.weight: found 4 of 5 rows" in captured
 
 
 def test_load_state_dict_drops_vocab_shape_mismatch_without_registry(capsys):
@@ -294,7 +292,7 @@ def test_load_state_dict_drops_vocab_shape_mismatch_without_registry(capsys):
 
     assert torch.equal(new.state_dict()[emb_key], before)
     captured = capsys.readouterr().out
-    assert "dropped (no atom registry remap)" in captured
+    assert "embedding.weight: not loaded" in captured
 
 
 def test_load_state_dict_preserves_strict_when_shapes_match(tmp_path: Path):
@@ -309,37 +307,37 @@ def test_load_state_dict_preserves_strict_when_shapes_match(tmp_path: Path):
     assert result.unexpected_keys == []
 
 
-def test_ancestor_ids_persist_and_load_with_checkpoint_state():
-    model = _tiny_genterp_model(n_atoms=8, n_ancestor_rows=3)
-    ancestor_ids = torch.zeros(8, 2, dtype=torch.long)
-    ancestor_ids[1, 0] = 1
-    ancestor_ids[2, 0] = 2
-    ancestor_ids[2, 1] = 3
-    model.model.embed.set_ancestor_ids(ancestor_ids)
-
-    state = model.state_dict()
-    assert "model.embed.ancestor_ids" in state
-
-    loaded = _tiny_genterp_model(n_atoms=8, n_ancestor_rows=3)
-    loaded.load_state_dict(state, strict=True)
-
-    assert loaded.model.embed.has_ancestors()
-    assert torch.equal(loaded.model.embed.ancestor_ids.cpu(), ancestor_ids)
+def _model_with_ancestors(table: list[list[int]], concepts: list[int]) -> GenterpForCausalLM:
+    """Atom ``i`` has the ancestors in row ``i``. Every number in the vector of an ancestor is its concept id."""
+    model = _tiny_genterp_model(n_atoms=len(table), n_ancestor_rows=len(concepts))
+    model.model.embed.set_ancestors(torch.tensor(table), torch.tensor(concepts))
+    with torch.no_grad():
+        model.model.embed.ancestor_embedding.weight[1:] = torch.tensor(concepts)[:, None].float()
+    return model
 
 
-def test_ancestor_ids_round_trip_through_save_pretrained(tmp_path: Path):
-    model = _tiny_genterp_model(n_atoms=8, n_ancestor_rows=3)
-    ancestor_ids = torch.zeros(8, 2, dtype=torch.long)
-    ancestor_ids[1, 0] = 1
-    ancestor_ids[2, 1] = 3
-    model.model.embed.set_ancestor_ids(ancestor_ids)
+def test_ancestors_round_trip_through_save_pretrained(tmp_path: Path):
+    model = _model_with_ancestors([[0, 0], [1, 0], [2, 3]], [10, 20, 30])
 
     model.save_pretrained(tmp_path)
     loaded = GenterpForCausalLM.from_pretrained(tmp_path)
 
-    assert loaded.config.genterp_cfg["n_ancestor_cols"] == 2
     assert loaded.model.embed.has_ancestors()
-    assert torch.equal(loaded.model.embed.ancestor_ids.cpu(), ancestor_ids)
+    assert torch.equal(loaded.model.embed.weight, model.model.embed.weight)
+
+
+def test_ancestor_vectors_follow_their_concepts():
+    """In a later vocabulary, concept 5 comes before the others, 20 is gone and 40 is new."""
+    old = _model_with_ancestors([[0, 0], [1, 0], [2, 3]], [10, 20, 30])
+    table = torch.tensor([[0, 0], [2, 0], [3, 1], [4, 0]])
+    current = _tiny_genterp_model(n_atoms=4, n_ancestor_rows=4)
+    current.model.embed.set_ancestors(table, torch.tensor([5, 10, 30, 40]))
+    current.configure_atom_registry_remap({"A": 1, "B": 2}, {"A": 1, "B": 2, "C": 3})
+
+    current.load_state_dict(old.state_dict())
+
+    assert torch.equal(current.model.embed.ancestor_ids, table)
+    assert current.model.embed.ancestor_embedding.weight[:, 0].tolist() == [0, 0, 10, 30, 0]
 
 
 def test_a_loaded_model_is_the_saved_one(tmp_path: Path):
@@ -352,21 +350,6 @@ def test_a_loaded_model_is_the_saved_one(tmp_path: Path):
         expected, found = dict(getattr(model, kind)()), dict(getattr(loaded, kind)())
         assert expected.keys() == found.keys()
         assert [name for name in expected if not torch.equal(expected[name], found[name])] == []
-
-
-def test_a_checkpoint_with_fewer_atoms_keeps_the_current_ancestor_table():
-    old = _tiny_genterp_model(n_atoms=8, n_ancestor_rows=3)
-    old.model.embed.set_ancestor_ids(torch.ones(8, 2, dtype=torch.long))
-    current = _tiny_genterp_model(n_atoms=9, n_ancestor_rows=3)
-    ancestor_ids = torch.full((9, 2), 2, dtype=torch.long)
-    current.model.embed.set_ancestor_ids(ancestor_ids)
-    registry = {f"X/{atom}": atom for atom in range(1, 9)}
-    current.configure_atom_registry_remap({k: v for k, v in registry.items() if v < 8}, registry)
-
-    current.load_state_dict(old.state_dict())
-
-    assert torch.equal(current.model.embed.ancestor_ids, ancestor_ids)
-    assert current.model.embed.weight.shape == (9, current.model.cfg.dim)
 
 
 def test_trainer_keeps_lengths_on_host_for_attention_control_flow(tmp_path: Path):
