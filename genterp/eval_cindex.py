@@ -48,7 +48,6 @@ from genterp.data import (
     PAD_ATOM,
     AtomVocab,
     EventStore,
-    _derive_event_groups,
     collate,
     split_static_and_events,
 )
@@ -160,14 +159,12 @@ class LandmarkDataset(Dataset):
         roles = self.events.role.slice(s.start, n_rows).to_numpy()
         static_idx, event_idx, delta_days = split_static_and_events(atoms, times, roles, s.birth_seconds)
         event_idx_local = event_idx[delta_days[event_idx] < s.landmark_age_days][-self.max_events:]
-        event_times = times[event_idx_local]
         return {
             "sex": s.sex,
             "static_atoms": atoms[static_idx].astype(np.int64).tolist(),
             "event_atoms": atoms[event_idx_local].astype(np.int64).tolist(),
             "event_ages": delta_days[event_idx_local].astype(np.float32),
             "event_values": values[event_idx_local].astype(np.float32),
-            "event_groups": _derive_event_groups(event_times).astype(np.int32, copy=False),
             "censor_age_days": float(s.censor_age_days),
             "landmark_age_days": float(s.landmark_age_days),
             "length": int(event_idx_local.size),

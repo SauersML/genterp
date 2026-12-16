@@ -43,17 +43,6 @@ def split_static_and_events(
     return np.flatnonzero(is_static & real), np.flatnonzero(is_event), age_days
 
 
-def _derive_event_groups(times: np.ndarray) -> np.ndarray:
-    """Dense per-subject group index: contiguous identical timestamps share an id.
-
-    The bag loss treats atoms of one timestamp as a set, not a sequence.
-    """
-    if times.size == 0:
-        return np.zeros(0, dtype=np.int32)
-    diff = np.concatenate(([0], (np.diff(times) != 0).astype(np.int32)))
-    return np.cumsum(diff, dtype=np.int32)
-
-
 def _assert_arrow_integer_range(array: pa.ChunkedArray, *, name: str, min_value: int, max_value: int) -> None:
     bounds = pc.min_max(array).as_py()
     observed_min = bounds["min"]
@@ -303,8 +292,6 @@ class CohortDataset(Dataset):
             "event_atoms": atoms[event_idx].tolist(),
             "event_ages": delta_days[event_idx].astype(np.float32, copy=False),
             "event_values": values[event_idx].astype(np.float32, copy=False),
-            # Over the window, so that they count up from 0 without gaps.
-            "event_groups": _derive_event_groups(times[event_idx]),
             "censor_age_days": float(censor_age_days),
             "length": int(event_idx.size),
         }
@@ -353,15 +340,11 @@ def collate(batch: list[dict], *, pad_to_multiple_of: int | None = None) -> dict
     event_ages = torch.zeros(B, T, dtype=torch.float32)
     event_values = torch.full((B, T), float("nan"), dtype=torch.float32)
     target_atoms = torch.zeros(B, T, dtype=torch.long)
-    event_groups = torch.full((B, T), -1, dtype=torch.long)  # -1 is no group, 0 is one
     for i, b in enumerate(batch):
         static_pad[i, : len(b["static_atoms"])] = False
         n_ev = len(b["event_atoms"])
         event_pad[i, :n_ev] = False
         if n_ev:
-            groups = b.get("event_groups")
-            if groups is not None and len(groups):
-                event_groups[i, :n_ev] = torch.from_numpy(np.asarray(groups, dtype=np.int64))
             event_ages[i, :n_ev] = torch.from_numpy(b["event_ages"])
             event_values[i, :n_ev] = torch.from_numpy(b["event_values"])
             target_atoms[i, :n_ev] = event_atoms[i, :n_ev]
@@ -374,7 +357,6 @@ def collate(batch: list[dict], *, pad_to_multiple_of: int | None = None) -> dict
         "event_pad": event_pad,
         "event_ages": event_ages,
         "event_values": event_values,
-        "event_groups": event_groups,
         "target_atoms": target_atoms,
         "censor_age": torch.tensor([b["censor_age_days"] for b in batch], dtype=torch.float32),
         "sex": torch.tensor([b["sex"] for b in batch], dtype=torch.long),

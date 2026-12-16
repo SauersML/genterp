@@ -573,10 +573,9 @@ class MarkedTPPHead(nn.Module):
         hidden: torch.Tensor,
         delta_t: torch.Tensor,
         target: torch.Tensor,
-        reduction: str = "sum",
     ) -> torch.Tensor:
         if target.numel() == 0:
-            return hidden.sum() * 0.0 if reduction == "sum" else hidden.new_zeros(0)
+            return hidden.sum() * 0.0
         features = self.mark_features(hidden, delta_t)
         k = min(self.sampled_mark_negatives, max(self.n_marks - 1, 1))
         negatives = self._sample_mark_negatives(k)
@@ -591,7 +590,7 @@ class MarkedTPPHead(nn.Module):
         negative_logits = negative_logits - (k * q_neg).log().to(negative_logits.dtype)
         logits = torch.cat([target_logits, negative_logits], dim=-1).float()
         labels = torch.zeros(logits.shape[0], dtype=torch.long, device=logits.device)
-        return F.cross_entropy(logits, labels, reduction=reduction)
+        return F.cross_entropy(logits, labels, reduction="sum")
 
     def exact_mark_nll(self, hidden: torch.Tensor, delta_t: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         return F.nll_loss(self.mark_log_probs(hidden, delta_t), target.long(), reduction="sum")
@@ -667,13 +666,6 @@ class GenterpConfig:
     mark_z_loss_max_tokens: int = 256
     min_time_delta_days: float = 1e-4
     n_ancestor_rows: int = 0  # Ancestors in ``ancestors.npz``.
-    # Atoms with the same timestamp have no order. This auxiliary loss scores the
-    # next time group as a set, with the same mark projection.
-    bag_loss_weight: float = 0.0
-    bag_loss_negatives: int = 256
-    # False: every event counts the same in the loss. True: every subject does.
-    # Changes ``loss`` only; the reported metrics stay event-weighted.
-    per_subject_loss_norm: bool = False
 
 
 class Genterp(nn.Module):
@@ -793,7 +785,6 @@ class Genterp(nn.Module):
         event_pad: torch.Tensor,
         censor_age: torch.Tensor,
         event_values: torch.Tensor,
-        event_groups: torch.Tensor | None = None,
         **batch,
     ) -> dict[str, torch.Tensor]:
         out = self.forward(
@@ -815,78 +806,7 @@ class Genterp(nn.Module):
             event_pad,
             censor_age,
             self.cfg.min_time_delta_days,
-            event_groups=event_groups,
-            bag_loss_weight=self.cfg.bag_loss_weight,
-            bag_loss_negatives=self.cfg.bag_loss_negatives,
-            pad_atom_idx=self.cfg.pad_atom_idx,
-            per_subject_norm=self.cfg.per_subject_loss_norm,
         )
-
-
-def bag_nll_same_time(
-    hidden: torch.Tensor,
-    event_atoms: torch.Tensor,
-    event_groups: torch.Tensor,
-    event_pad: torch.Tensor,
-    output_weight: torch.Tensor,
-    mark_noise_probs: torch.Tensor,
-    n_negatives: int,
-    pad_atom_idx: int = 0,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Sampled multi-label BCE over same-time atom sets.
-
-    The hidden state at the last position of group g predicts the set of atoms
-    in group g+1: -Σ_pos log σ(h·e_pos) - Σ_neg log(1 - σ(h·e_neg)). All
-    predictors share ``n_negatives`` unigram samples; one that is in a
-    predictor's own set does not count against it.
-
-    Returns ``(loss per predictor, n_predictors)``, both 0 without a transition.
-    """
-    zero_loss = hidden.sum() * 0.0
-    zero_count = hidden.new_tensor(0, dtype=torch.long)
-    real = (~event_pad) & (event_groups >= 0) & (event_atoms != pad_atom_idx)
-    boundary = torch.zeros_like(real)
-    boundary[:, :-1] = (
-        real[:, :-1]
-        & real[:, 1:]
-        & (event_groups[:, 1:] != event_groups[:, :-1])
-    )
-    pred_b, pred_s = boundary.nonzero(as_tuple=True)
-    P = pred_b.numel()
-    if P == 0:
-        return zero_loss, zero_count
-    h_pred = hidden[pred_b, pred_s]  # (P, d)
-
-    # ``nonzero`` lists the predictors row by row, so within a row the (g-1)-th
-    # boundary is the predictor for group g.
-    atom_b, atom_t = (real & (event_groups >= 1)).nonzero(as_tuple=True)
-    atom_ids = event_atoms[atom_b, atom_t].long()
-    boundaries = boundary.long().sum(dim=1)
-    row_offset = boundaries.cumsum(0) - boundaries
-    pred_idx = row_offset[atom_b] + event_groups[atom_b, atom_t].long() - 1
-    # Groups that are not numbered 0, 1, 2, … could point past the last predictor.
-    keep = pred_idx < P
-    atom_ids, pred_idx = atom_ids[keep], pred_idx[keep]
-    if atom_ids.numel() == 0:
-        return zero_loss, zero_count
-
-    pos_logits = (h_pred[pred_idx] * output_weight[atom_ids]).sum(dim=-1).float()
-    pos_loss = F.binary_cross_entropy_with_logits(
-        pos_logits, torch.ones_like(pos_logits), reduction="sum"
-    )
-
-    k = max(1, min(n_negatives, output_weight.shape[0] - 1))
-    neg_atoms = torch.multinomial(mark_noise_probs, k, replacement=True)
-    neg_logits = (h_pred @ output_weight[neg_atoms].T).float()  # (P, k)
-    neg_mask = torch.ones_like(neg_logits, dtype=torch.bool)
-    a_idx, j_idx = (atom_ids.unsqueeze(1) == neg_atoms.unsqueeze(0)).nonzero(as_tuple=True)
-    neg_mask[pred_idx[a_idx], j_idx] = False
-    neg_bce = F.binary_cross_entropy_with_logits(
-        neg_logits, torch.zeros_like(neg_logits), reduction="none"
-    )
-    neg_loss = (neg_bce * neg_mask.float()).sum()
-
-    return (pos_loss + neg_loss) / P, hidden.new_tensor(P, dtype=torch.long)
 
 
 def marked_tpp_value_loss(
@@ -901,11 +821,6 @@ def marked_tpp_value_loss(
     event_pad: torch.Tensor,
     censor_age: torch.Tensor,
     min_time_delta_days: float,
-    event_groups: torch.Tensor | None = None,
-    bag_loss_weight: float = 0.0,
-    bag_loss_negatives: int = 256,
-    pad_atom_idx: int = 0,
-    per_subject_norm: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Joint NLL: marked-TPP (time + mark) + value (robust z-space density) + right-censoring.
 
@@ -999,22 +914,6 @@ def marked_tpp_value_loss(
         mark_z_loss = hidden.sum() * 0.0
     weighted_mark_z_loss = tpp.mark_z_loss_weight * mark_z_loss
 
-    if bag_loss_weight > 0.0 and event_groups is not None:
-        bag_nll, n_bag_predictors = bag_nll_same_time(
-            hidden=hidden,
-            event_atoms=target_atoms,
-            event_groups=event_groups,
-            event_pad=event_pad,
-            output_weight=tpp._output_weight(),
-            mark_noise_probs=tpp.mark_noise_probs,
-            n_negatives=bag_loss_negatives,
-            pad_atom_idx=pad_atom_idx,
-        )
-    else:
-        bag_nll = hidden.sum() * 0.0
-        n_bag_predictors = hidden.new_tensor(0, dtype=torch.long)
-    weighted_bag_nll = float(bag_loss_weight) * bag_nll
-
     B = real_mask.shape[0]
     subject = torch.arange(B, device=hidden.device).unsqueeze(1).expand_as(real_mask)
     time_subject = subject[any_mask][real_any]
@@ -1026,35 +925,7 @@ def marked_tpp_value_loss(
     per_subject_time_sum = _subject_sum(time_subject, -real_time_lp.detach())
     per_subject_real_count = _subject_sum(subject[real_mask], torch.ones_like(mark_target, dtype=torch.float32))
 
-    if per_subject_norm:
-        # Average each head over the tokens of a subject, then over the subjects that have any.
-        def _subject_mean(index: torch.Tensor, token_loss: torch.Tensor) -> torch.Tensor:
-            if token_loss.numel() == 0:
-                return hidden.sum() * 0.0
-            counts = _subject_sum(index, torch.ones_like(token_loss))
-            active = counts > 0
-            return (_subject_sum(index, token_loss)[active] / counts[active]).mean().to(hidden.dtype)
-
-        # The exact-mark term corrects a sum over the whole batch and has no share
-        # per subject, so the mark loss is the sampled softmax alone.
-        if tpp.training:
-            mark_token_loss = tpp.sampled_mark_nll(mark_hidden, delta_mark, mark_target, reduction="none")
-        else:
-            mark_token_loss = -mark_lp
-        time_total = _subject_mean(time_subject, -real_time_lp)
-        censor_total = _subject_mean(subject[any_mask][~real_any], -censor_time_ls)
-        mark_total = _subject_mean(subject[real_mask], mark_token_loss)
-        value_total = _subject_mean(subject[mag_mask], value_nll_tokens)
-        total = (
-            time_total
-            + mark_total
-            + value_weight * value_total
-            + censor_weight * censor_total
-            + weighted_mark_z_loss
-            + weighted_bag_nll
-        )
-    else:
-        total = time_nll + mark_nll + value_weight * value_nll + censor_weight * censor_nll + weighted_mark_z_loss + weighted_bag_nll
+    total = time_nll + mark_nll + value_weight * value_nll + censor_weight * censor_nll + weighted_mark_z_loss
 
     return {
         "loss": total,
@@ -1076,9 +947,6 @@ def marked_tpp_value_loss(
         "n_mag": n_mag,
         "value_loss_weight": value_weight,
         "censor_loss_weight": censor_weight,
-        "bag_nll": bag_nll,
-        "weighted_bag_nll": weighted_bag_nll,
-        "n_bag_predictors": n_bag_predictors,
         "n_subject": hidden.new_tensor(hidden.shape[0]),
         "per_subject_time_sum": per_subject_time_sum,
         "per_subject_real_count": per_subject_real_count,

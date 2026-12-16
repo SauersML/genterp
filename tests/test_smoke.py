@@ -328,42 +328,6 @@ def test_value_head_sample():
     assert torch.isfinite(z).all()
 
 
-def test_per_subject_loss_norm_differs_from_event_weighted_when_lengths_skew():
-    """Per-subject normalization must average over subjects, not over tokens."""
-    from dataclasses import replace
-    cfg = tiny_config()
-    model = Genterp(cfg).eval()
-    _mark_some_atoms_magnitude(model)
-    # Build a batch where one subject has many more events than the other so
-    # event-weighted and subject-weighted means provably differ.
-    batch = make_batch(B=2, T=12, n_atoms=cfg.n_atoms, seed=0)
-    batch["event_pad"][0, 8:] = True  # subject 0 has 8 events; subject 1 has 12
-
-    with torch.no_grad():
-        ld_event = model.loss(**batch)
-        model.cfg = replace(model.cfg, per_subject_loss_norm=True)
-        ld_subject = model.loss(**batch)
-    assert torch.isfinite(ld_event["loss"])
-    assert torch.isfinite(ld_subject["loss"])
-    # Diagnostic per-token NLLs must be identical under either reduction so
-    # logged metrics stay comparable across runs.
-    assert torch.allclose(ld_event["time_nll"], ld_subject["time_nll"])
-    assert torch.allclose(ld_event["mark_nll"], ld_subject["mark_nll"])
-
-
-def test_per_subject_loss_norm_is_robust_to_empty_heads():
-    """A batch where some heads see zero tokens must produce finite loss."""
-    from dataclasses import replace
-    cfg = tiny_config()
-    model = Genterp(cfg).eval()
-    # No magnitude atoms → value head sees zero tokens.
-    batch = make_batch(n_atoms=cfg.n_atoms, seed=1)
-    model.cfg = replace(model.cfg, per_subject_loss_norm=True)
-    with torch.no_grad():
-        ld = model.loss(**batch)
-    assert torch.isfinite(ld["loss"])
-
-
 def test_loss_emits_per_subject_time_sum_and_count():
     """Per-subject diagnostics enable group-stratified eval metrics."""
     cfg = tiny_config()

@@ -101,7 +101,6 @@ def test_landmark_dataset_uses_role_for_static_split():
 
     assert item["static_atoms"] == [22]
     assert item["event_atoms"] == [11, 33]
-    assert item["event_groups"].tolist() == [0, 1]
 
 
 def test_outcome_table():
