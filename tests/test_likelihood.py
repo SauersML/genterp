@@ -1,0 +1,127 @@
+"""The time likelihood, its compensator, and who counts as censored."""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import polars as pl
+import pytest
+import torch
+
+from genterp import Genterp
+from genterp.data import (
+    ROLE_DEATH,
+    CohortDataset,
+    _drop_events,
+    collate,
+    split_static_and_events,
+)
+from tests._factories import make_batch, tiny_config
+
+DAY = 86400
+
+
+def _write_long_subject(tmp_path, n_events: int = 20) -> None:
+    pl.DataFrame(
+        {
+            "subject_id": [1] * n_events,
+            "time_seconds": [DAY * (i + 1) for i in range(n_events)],
+            "atom": [i + 1 for i in range(n_events)],
+            "value": [None] * n_events,
+            "role": [0] * n_events,
+        },
+        schema_overrides={"value": pl.Float64},
+    ).write_parquet(tmp_path / "events.parquet")
+    pl.DataFrame(
+        {
+            "subject_id": [1],
+            "start": [0],
+            "end": [n_events - 1],
+            "sex": [0],
+            "birth_seconds": [0],
+            "censor_seconds": [DAY * 1000],
+        }
+    ).write_parquet(tmp_path / "subjects.parquet")
+
+
+def test_only_the_window_that_reaches_the_end_of_the_record_is_censored(tmp_path, monkeypatch):
+    _write_long_subject(tmp_path)
+    ds = CohortDataset(tmp_path, max_events=5, window_policy="random")
+
+    monkeypatch.setattr(np.random, "randint", lambda low, high: 4)
+    middle = ds[0]
+    monkeypatch.setattr(np.random, "randint", lambda low, high: 15)
+    last = ds[0]
+
+    assert middle["event_atoms"] == [5, 6, 7, 8, 9]
+    assert math.isnan(middle["censor_age_days"])
+    assert last["event_atoms"] == [16, 17, 18, 19, 20]
+    assert last["censor_age_days"] == 1000.0
+
+
+def test_loss_leaves_out_the_survival_term_for_windows_that_stop_mid_record():
+    cfg = tiny_config(n_atoms=32)
+    torch.manual_seed(0)
+    model = Genterp(cfg).eval()
+    batch = make_batch(B=2, T=8, n_atoms=cfg.n_atoms)
+    batch["event_pad"][:, 6:] = True
+    full = model.loss(**batch)
+    batch["censor_age"] = batch["censor_age"].clone()
+    batch["censor_age"][0] = float("nan")
+    partial = model.loss(**batch)
+
+    assert full["n_censor"].item() == 2
+    assert partial["n_censor"].item() == 1
+    torch.testing.assert_close(partial["time_nll"], full["time_nll"])
+    partial["loss"].backward()
+    assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
+
+
+def test_dropping_events_never_removes_a_timestamp():
+    np.random.seed(0)
+    times = np.array([0, 0, 0, 5, 9, 9, 12], dtype=np.int32)
+    for _ in range(50):
+        kept = _drop_events(np.arange(7), times, drop_prob=0.9)
+        assert np.unique(times[kept]).tolist() == [0, 5, 9, 12]
+        assert (np.diff(kept) > 0).all()
+
+
+def test_events_after_the_day_of_death_are_not_events():
+    times = np.array([0, 10 * DAY, 20 * DAY, 20 * DAY + 3600, 25 * DAY])
+    roles = np.array([10, 0, ROLE_DEATH, 0, 0])
+    static_idx, event_idx, _ = split_static_and_events(np.arange(1, 6), times, roles, 0.0)
+
+    assert static_idx.tolist() == [0]
+    assert event_idx.tolist() == [1, 2, 3]
+
+
+def _one_transition_batch(delta: float, *, censored: bool) -> dict:
+    batch = collate(
+        [
+            {
+                "sex": 0,
+                "static_atoms": [1],
+                "event_atoms": [2] if censored else [2, 3],
+                "event_ages": np.array([0.0] if censored else [0.0, delta], dtype=np.float32),
+                "event_values": np.full(1 if censored else 2, np.nan, dtype=np.float32),
+                "censor_age_days": delta if censored else float("nan"),
+            }
+        ]
+    )
+    return batch
+
+
+def test_time_density_and_survival_are_one_distribution():
+    """-d/dt S(t) = p(t), and p integrates to 1 - S over any window."""
+    cfg = tiny_config(n_atoms=32)
+    torch.manual_seed(1)
+    model = Genterp(cfg).eval()
+    edges = np.exp(np.linspace(math.log(0.05), math.log(20.0), 400))
+    with torch.no_grad():
+        log_p = [-model.loss(**_one_transition_batch(t, censored=False))["time_nll"].item() for t in edges]
+        surv = [math.exp(-model.loss(**_one_transition_batch(t, censored=True))["censor_nll"].item()) for t in edges[[0, -1]]]
+    mass = np.trapezoid(np.exp(log_p), edges)
+
+    assert 0.05 < mass < 1.0
+    assert mass == pytest.approx(surv[0] - surv[1], abs=2e-3)
