@@ -20,6 +20,7 @@ import numpy as np
 import psutil
 import torch
 import transformers
+from safetensors import safe_open
 from safetensors.torch import load_file
 from torch.utils.data import DataLoader, Dataset, IterableDataset, Subset
 from transformers import trainer as hf_trainer
@@ -35,6 +36,7 @@ RUNTIME_STATE_FILE = "genterp_runtime.json"
 FINAL_POINTER_FILE = "final_checkpoint.json"
 ANCESTORS_FILE = "ancestors.npz"
 ATOM_REGISTRY_FILE = "atom_registry.json"
+ANCESTOR_TABLE_KEYS = ("model.embed.ancestor_ids", "model.embed.ancestor_concepts")
 CHECKPOINT_RE = re.compile(r"^checkpoint-(\d+)$")
 
 
@@ -114,31 +116,18 @@ class GenterpForCausalLM(transformers.PreTrainedModel):
     def __init__(self, config: GenterpHFConfig):
         super().__init__(config)
         self.model = Genterp(GenterpConfig(**config.genterp_cfg))
-        self._atom_id_remap: list[tuple[int, int]] | None = None
-        self._atom_id_remap_summary = ""
+        self._atom_rows: list[tuple[int, int]] | None = None
 
     def configure_atom_registry_remap(
         self,
         checkpoint_registry: dict[str, int] | None,
         current_registry: dict[str, int] | None,
     ) -> None:
-        """Tell ``load_state_dict`` how to map vocab rows by canonical atom code."""
-        self._atom_id_remap = None
-        self._atom_id_remap_summary = ""
-        if checkpoint_registry is None or current_registry is None:
-            return
-        validate_atom_registry(checkpoint_registry)
-        validate_atom_registry(current_registry)
-        if checkpoint_registry == current_registry:
-            return
-        shared_codes = sorted(set(checkpoint_registry) & set(current_registry))
-        remap = [(0, 0)]
-        remap.extend((checkpoint_registry[code], current_registry[code]) for code in shared_codes)
-        self._atom_id_remap = remap
-        self._atom_id_remap_summary = (
-            f"shared_codes={len(shared_codes):,} "
-            f"ckpt_atoms={len(checkpoint_registry):,} current_atoms={len(current_registry):,}"
-        )
+        """Tell ``load_state_dict`` which saved row each atom has, by its canonical code."""
+        self._atom_rows = None
+        if checkpoint_registry is not None and current_registry is not None and checkpoint_registry != current_registry:
+            shared = checkpoint_registry.keys() & current_registry.keys()
+            self._atom_rows = [(0, 0), *((checkpoint_registry[code], current_registry[code]) for code in shared)]
 
     @classmethod
     def from_pretrained(cls, path: str | Path) -> GenterpForCausalLM:
@@ -155,76 +144,44 @@ class GenterpForCausalLM(transformers.PreTrainedModel):
     def forward(self, **batch: torch.Tensor) -> dict[str, torch.Tensor]:
         return self.model.loss(**batch)
 
-    def _sync_config_from_model(self) -> None:
-        self.model.cfg.n_ancestor_cols = int(self.model.embed.ancestor_ids.shape[1])
-        self.config.genterp_cfg = asdict(self.model.cfg)
-
-    def save_pretrained(self, *args, **kwargs) -> None:
-        self._sync_config_from_model()
-        return super().save_pretrained(*args, **kwargs)
-
     def load_state_dict(self, state_dict, strict=True, assign=False):
-        """Warm-load vocab-shaped tensors by canonical atom code, never prefix order."""
+        """Load the rows of atoms by their code and those of ancestors by their concept, never by number.
+
+        The model keeps its own ancestor table. If it has none, it takes the saved one.
+        """
         embed = self.model.embed
-        ancestor_key = "model.embed.ancestor_ids"
-        saved = state_dict.get(ancestor_key)
-        # Otherwise its rows are those of other atoms, and the current table stays.
-        if (
-            saved is not None
-            and self._atom_id_remap is None
-            and saved.shape[0] == embed.embedding.num_embeddings
-            and (saved.numel() == 0 or int(saved.max()) < embed.ancestor_embedding.num_embeddings)
-        ):
-            embed.set_ancestor_ids(saved)
+        table, concepts = (state_dict.get(key, torch.zeros(0, dtype=torch.long)) for key in ANCESTOR_TABLE_KEYS)
+        same_size = len(table) == len(embed.ancestor_ids) and len(concepts) == len(embed.ancestor_concepts)
+        if same_size and not embed.has_ancestors():
+            embed.set_ancestors(table, concepts)
+
+        ancestor_rows = None
+        if not torch.equal(concepts.cpu(), embed.ancestor_concepts.cpu()):
+            row_of = {concept: row for row, concept in enumerate(embed.ancestor_concepts.tolist(), 1)}
+            ancestor_rows = [(0, 0), *((row, row_of[c]) for row, c in enumerate(concepts.tolist(), 1) if c in row_of)]
+        rows_of = {**dict.fromkeys(self._vocab_axis_keys, self._atom_rows), "model.embed.ancestor_embedding.weight": ancestor_rows}
 
         own = super().state_dict()
-        actions: list[str] = []
-        filtered: dict[str, torch.Tensor] = {}
-        for k, v in state_dict.items():
-            own_v = own.get(k)
-            if k == ancestor_key:
+        loaded = dict(state_dict)
+        for key, value in state_dict.items():
+            if key not in own:
                 continue
-            if own_v is None:
-                filtered[k] = v
-                continue
-            by_atom = k in self._vocab_axis_keys
-            same_columns = v.ndim == own_v.ndim and v.shape[1:] == own_v.shape[1:]
-            if by_atom and same_columns and self._atom_id_remap is not None:
-                rows = [(old, new) for old, new in self._atom_id_remap if old < v.shape[0] and new < own_v.shape[0]]
-                old_ids, new_ids = map(list, zip(*rows, strict=True))
-                filtered[k] = own_v.detach().clone()
-                filtered[k][new_ids] = v[old_ids].to(own_v)
-                action = f"registry-remapped[rows={len(rows)}]"
-            elif v.shape == own_v.shape:
-                filtered[k] = v
-                continue
-            elif by_atom:
-                action = "dropped (no atom registry remap)"
-            elif same_columns:
-                n = min(v.shape[0], own_v.shape[0])
-                filtered[k] = own_v.detach().clone()
-                filtered[k][:n] = v[:n].to(own_v)
-                action = f"prefix-copied[:n={n}]"
-            else:
-                action = "dropped (incompatible)"
-            actions.append(f"{k} ckpt{tuple(v.shape)}→cur{tuple(own_v.shape)} [{action}]")
-        filtered[ancestor_key] = own[ancestor_key].detach().clone()
-        if actions:
-            preview = ", ".join(actions[:5])
-            if len(actions) > 5:
-                preview += f", +{len(actions) - 5} more"
-            print(f"[warm-start] handled {len(actions)} shape-mismatched param(s): {preview}")
-            if self._atom_id_remap_summary:
-                print(f"[warm-start] atom registry remap: {self._atom_id_remap_summary}")
-        load_result = super().load_state_dict(
-            filtered,
-            strict=False if actions else strict,
-            assign=assign,
-        )
+            rows = rows_of.get(key)
+            if key in ANCESTOR_TABLE_KEYS:
+                loaded[key] = own[key]
+            elif rows is not None and value.shape[1:] == own[key].shape[1:]:
+                old, new = map(list, zip(*rows, strict=True))
+                loaded[key] = own[key].clone()
+                loaded[key][new] = value[old].to(own[key])
+                print(f"[warm-start] {key}: found {len(rows):,} of {len(own[key]):,} rows")
+            elif value.shape != own[key].shape:
+                loaded[key] = own[key]
+                print(f"[warm-start] {key}: not loaded, {tuple(value.shape)} became {tuple(own[key].shape)}")
+        result = super().load_state_dict(loaded, strict=strict, assign=assign)
         # A NaN weight row poisons every input that reads it, so repair
         # checkpoints written after a bad optimizer step.
         _zero_non_finite(chain(self.named_parameters(), self.named_buffers()), "loaded weights")
-        return load_result
+        return result
 
 
 class RuntimeStateCallback(transformers.TrainerCallback):
@@ -633,14 +590,16 @@ def checkpoint_runtime_state(path: str | Path) -> dict[str, object] | None:
 
 
 def why_reset_training_state(
-    checkpoint: str | Path, runtime: TorchRuntime, cfg: GenterpConfig, atom_registry: dict[str, int]
+    checkpoint: str | Path, runtime: TorchRuntime, ancestor_concepts: torch.Tensor, atom_registry: dict[str, int]
 ) -> list[str]:
     """What changed since the checkpoint. Adam's moments fit only the parameters they were made for."""
-    saved_cfg = json.loads((Path(checkpoint) / "config.json").read_text())["genterp_cfg"]
+    with safe_open(Path(checkpoint) / "model.safetensors", framework="pt") as weights:
+        key = ANCESTOR_TABLE_KEYS[1]
+        saved_concepts = weights.get_tensor(key) if key in weights.keys() else None
     changed = {
         "hardware": checkpoint_runtime_state(checkpoint) != runtime_state(runtime),
         "atom registry": load_atom_registry(Path(checkpoint) / ATOM_REGISTRY_FILE) != atom_registry,
-        "number of ancestors": saved_cfg["n_ancestor_rows"] != cfg.n_ancestor_rows,
+        "ancestors": saved_concepts is None or not torch.equal(saved_concepts, ancestor_concepts),
     }
     return [name for name, differs in changed.items() if differs]
 
@@ -710,16 +669,12 @@ def save_final_model(
     atomic_write_json(output_dir / FINAL_POINTER_FILE, {"path": final_dir.name})
 
 
-def _load_ancestors(path: Path) -> tuple[torch.Tensor, int] | None:
-    """Read the table that ``scripts/build_ancestors.py`` describes, and its number of ancestors.
-
-    Without the file the embedding stays flat. Ancestor vectors start at zero, so
-    adding the table does not change the first output of a warm-started model.
-    """
+def _load_ancestors(path: Path) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Read the table that ``scripts/build_ancestors.py`` describes. Without the file the embedding stays flat."""
     if not path.is_file():
         return None
-    data = np.load(path, allow_pickle=False)
-    return torch.from_numpy(data["ancestor_ids"]), int(data["n_ancestor_rows"])
+    data = np.load(path)
+    return torch.from_numpy(data["ancestor_ids"]), torch.from_numpy(data["ancestor_concepts"])
 
 
 def _load_value_stats(path: Path, vocab: AtomVocab, n_atoms: int | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -861,29 +816,31 @@ def main(argv: list[str] | None = None) -> None:
         f"RSS={psutil.Process().memory_info().rss / 1e9:.2f}GB",
     )
 
-    pending_ancestors = _load_ancestors(etl / ANCESTORS_FILE)
-    target_n_ancestor_rows = pending_ancestors[1] if pending_ancestors is not None else 0
-    target_n_ancestor_cols = int(pending_ancestors[0].shape[1]) if pending_ancestors is not None else 0
+    ancestors = _load_ancestors(etl / ANCESTORS_FILE)
     # --tiny has about 1/1000 of the parameters: they scale as layers * dim^2.
     size = {"dim": 32, "n_heads": 2, "n_layers": 2} if tiny else {"dim": 512, "n_heads": 8, "n_layers": 8}
     cfg = GenterpConfig(
         n_atoms=n_atoms,
         **size,
-        n_ancestor_rows=target_n_ancestor_rows,
-        n_ancestor_cols=target_n_ancestor_cols,
+        n_ancestor_rows=len(ancestors[1]) if ancestors else 0,
         bag_loss_weight=BAG_LOSS_WEIGHT,
         bag_loss_negatives=BAG_LOSS_NEGATIVES,
     )
     setup.log(
         "model config",
         f"n_atoms={cfg.n_atoms:,} dim={cfg.dim} layers={cfg.n_layers} "
-        f"n_ancestor_rows={cfg.n_ancestor_rows} n_ancestor_cols={cfg.n_ancestor_cols}",
+        f"n_ancestor_rows={cfg.n_ancestor_rows}",
     )
 
     resume_checkpoint = latest_checkpoint(output_dir)
     start_from = resume_checkpoint or final_model_path(output_dir)
-    reset_reasons = why_reset_training_state(resume_checkpoint, runtime, cfg, current_atom_registry) if resume_checkpoint else []
     model = GenterpForCausalLM(GenterpHFConfig(genterp_cfg=asdict(cfg)))
+    if ancestors:
+        model.model.embed.set_ancestors(*ancestors)
+    reset_reasons = []
+    if resume_checkpoint is not None:
+        concepts = model.model.embed.ancestor_concepts
+        reset_reasons = why_reset_training_state(resume_checkpoint, runtime, concepts, current_atom_registry)
     if start_from is not None:
         model.configure_atom_registry_remap(load_atom_registry(Path(start_from) / ATOM_REGISTRY_FILE), current_atom_registry)
         if resume_checkpoint is None:
@@ -899,16 +856,6 @@ def main(argv: list[str] | None = None) -> None:
     mu, sigma, has_mag = _load_value_stats(etl / "value_stats.json", vocab, model.model.cfg.n_atoms)
     model.model.value_mod.set_stats(mu, sigma, has_mag)
     setup.log("training events", f"tokens={int(train_atom_counts.sum()):,} magnitude_atoms={int(has_mag.sum().item()):,}")
-
-    if pending_ancestors is not None:
-        ancestor_ids, _ = pending_ancestors
-        if ancestor_ids.shape[0] == cfg.n_atoms:
-            model.model.embed.set_ancestor_ids(ancestor_ids)
-        else:
-            print(
-                f"[ancestors] shape mismatch: file has {ancestor_ids.shape[0]} atoms, "
-                f"model has {cfg.n_atoms}; skipping. Rebuild {ANCESTORS_FILE} from current vocab."
-            )
 
     cindex_cohort = None
     try:

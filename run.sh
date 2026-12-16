@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Update this checkout, then run the ETL, the training and the CLT training.
-# Arguments such as --tiny go to every step.
+# Arguments such as --tiny go to the ETL and to both trainings.
 set -euo pipefail
 
 log() {
@@ -50,7 +50,7 @@ uv sync
 log "ETL"
 uv run python -m scripts.aou_etl "$@"
 log "ancestor table"
-uv run python -m scripts.build_ancestors "$@"
+uv run python -m scripts.build_ancestors
 
 GPU_COUNT="$(uv run python -c 'import torch; print(torch.cuda.device_count() if torch.cuda.is_available() else 0)')"
 log "training on ${GPU_COUNT:-0} GPUs"

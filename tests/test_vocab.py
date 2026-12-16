@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from genterp.vocab import build_atom_registry, collapse_targets, materialize_atom_indices
+from scripts.build_ancestors import ancestor_table
 
 
 def collapse_vocabulary(own_counts, coverage, ancestors, threshold):
@@ -104,3 +105,14 @@ def test_collapse_materializes_ids_from_registry_not_sorted_order():
 
     assert atom_idx["Z"] == 1
     assert atom_idx["A"] == 2
+
+
+def test_ancestor_table_has_a_row_for_every_atom_of_the_registry():
+    vocab = {"A": 1, "a rare kind of A": 1, "B": 2, "a text answer": 3}
+    concepts = {"A": 100, "a rare kind of A": 101, "B": 200}
+    ancestors = {100: [(100, 0), (7, 1), (9, 2)], 101: [(101, 0), (100, 1), (9, 1)], 200: [(200, 0)]}
+
+    # Atom 4 has left the vocabulary, but the registry and the model still have it.
+    ids, row_concepts = ancestor_table(vocab, 5, concepts, ancestors)
+
+    assert [[int(row_concepts[row - 1]) for row in atom if row] for atom in ids] == [[], [7, 9, 100], [], [], []]

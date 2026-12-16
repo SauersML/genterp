@@ -292,7 +292,6 @@ class AtomEmbedding(nn.Module):
         dim: int,
         padding_idx: int = 0,
         n_ancestor_rows: int = 0,
-        n_ancestor_cols: int = 0,
     ):
         super().__init__()
         self.padding_idx = padding_idx
@@ -303,37 +302,20 @@ class AtomEmbedding(nn.Module):
         # Row 0 is padding. The row count is fixed here so that checkpoints load.
         self.ancestor_embedding = nn.Embedding(n_ancestor_rows + 1, dim, padding_idx=0)
         nn.init.zeros_(self.ancestor_embedding.weight)
-        self.register_buffer(
-            "ancestor_ids",
-            torch.zeros(n_atoms, n_ancestor_cols, dtype=torch.long),
-            persistent=True,
-        )
-
-    def _load_from_state_dict(self, state_dict, prefix, *args) -> None:
-        """Give ``ancestor_ids`` the saved width first; it differs from one ETL build to the next."""
-        saved = state_dict.get(prefix + "ancestor_ids")
-        if saved is not None and saved.shape != self.ancestor_ids.shape:
-            self.ancestor_ids = self.ancestor_ids.new_zeros(saved.shape)
-        super()._load_from_state_dict(state_dict, prefix, *args)
+        self.register_buffer("ancestor_ids", torch.zeros(n_atoms, 0, dtype=torch.long))
+        self.register_buffer("ancestor_concepts", torch.zeros(n_ancestor_rows, dtype=torch.long))
 
     @torch.no_grad()
-    def set_ancestor_ids(self, ancestor_ids: torch.Tensor) -> None:
-        """Attach the (n_atoms, max_anc) table of ancestor node ids, padded with 0."""
+    def set_ancestors(self, ancestor_ids: torch.Tensor, concepts: torch.Tensor) -> None:
+        """Attach the (n_atoms, max_anc) table of ancestor rows, padded with 0, and the concept of each row from 1 on."""
+        n_atoms, n_rows = self.embedding.num_embeddings, len(self.ancestor_concepts)
+        if len(ancestor_ids) != n_atoms or len(concepts) != n_rows:
+            raise ValueError(
+                f"the table has {len(ancestor_ids)} atoms and {len(concepts)} ancestors, the model {n_atoms} and {n_rows}"
+            )
         device = self.embedding.weight.device
-        ancestor_ids = ancestor_ids.to(device=device, dtype=torch.long)
-        if ancestor_ids.shape[0] != self.embedding.num_embeddings:
-            raise ValueError(
-                f"ancestor_ids has {ancestor_ids.shape[0]} rows but embedding has "
-                f"{self.embedding.num_embeddings} atoms"
-            )
-        max_node = int(ancestor_ids.max().item()) if ancestor_ids.numel() else 0
-        if max_node >= self.ancestor_embedding.num_embeddings:
-            raise ValueError(
-                f"ancestor_ids references node id {max_node} but ancestor_embedding has only "
-                f"{self.ancestor_embedding.num_embeddings} rows; reconstruct the model with "
-                f"GenterpConfig(n_ancestor_rows={max_node})"
-            )
-        self.ancestor_ids = ancestor_ids
+        self.ancestor_ids = ancestor_ids.to(device)
+        self.ancestor_concepts = concepts.to(device)
 
     def has_ancestors(self) -> bool:
         return self.ancestor_ids.numel() > 0
@@ -684,10 +666,7 @@ class GenterpConfig:
     mark_z_loss_weight: float = 1e-4
     mark_z_loss_max_tokens: int = 256
     min_time_delta_days: float = 1e-4
-    # Shape of the ancestor table: distinct ancestors, and the most that one atom
-    # has. Both 0 without a table. Set from ``ancestors.npz`` before construction.
-    n_ancestor_rows: int = 0
-    n_ancestor_cols: int = 0
+    n_ancestor_rows: int = 0  # Ancestors in ``ancestors.npz``.
     # Atoms with the same timestamp have no order. This auxiliary loss scores the
     # next time group as a set, with the same mark projection.
     bag_loss_weight: float = 0.0
@@ -708,7 +687,6 @@ class Genterp(nn.Module):
             cfg.dim,
             padding_idx=cfg.pad_atom_idx,
             n_ancestor_rows=cfg.n_ancestor_rows,
-            n_ancestor_cols=cfg.n_ancestor_cols,
         )
         self.sex_embedding = nn.Embedding(cfg.n_sexes, cfg.dim)
         nn.init.normal_(self.sex_embedding.weight, std=0.02)
