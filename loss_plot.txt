@@ -206,7 +206,7 @@ try:
     if own_caches:
         _oc_dir = max(own_caches, key=lambda d: d.stat().st_mtime)
         _cc_pairs = json.loads((_oc_dir / "concept_codes.json").read_text())
-        _cid_to_code = {int(cid): str(code) for cid, code in _cc_pairs}
+        _cid_to_code = {int(cid): str(code) for cid, code, *_ in _cc_pairs}
         _own_files = sorted(_oc_dir.glob("own_counts-*.json"),
                             key=lambda p: p.stat().st_mtime, reverse=True)
         if _own_files:
@@ -252,7 +252,7 @@ try:
         if cache_dirs:
             cache_dir = max(cache_dirs, key=lambda d: d.stat().st_mtime)
             cid_to_code = {int(cid): str(code)
-                           for cid, code in json.loads((cache_dir / "concept_codes.json").read_text())}
+                           for cid, code, *_ in json.loads((cache_dir / "concept_codes.json").read_text())}
             code_to_cid = {code: cid for cid, code in cid_to_code.items()}
             cdr = os.environ.get("WORKSPACE_CDR")
             if cdr:
