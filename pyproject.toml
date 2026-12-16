@@ -25,16 +25,17 @@ dependencies = [
   "pyarrow>=15",
   "scikit-learn>=1.5",
   "scikit-survival>=0.22",
-  "umap-learn>=0.5",
   "duckdb>=1.1",
   "psutil>=5.9",
-  "transformers>=4.46",
+  "transformers>=5.0",
   "accelerate>=1.0",
   "datasets>=3.0",
   "google-cloud-bigquery[bqstorage]>=3.25",
   "google-cloud-storage>=2.18",
-  "pytest>=8",
 ]
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.6"]
 
 [[tool.uv.index]]
 name = "pytorch-cu118"

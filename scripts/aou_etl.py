@@ -1758,12 +1758,12 @@ def _train_subject_ids_parquet(all_events_path: Path, cache_dir: Path, source_ke
     _log(f"cache miss: {out_path.name}; enumerating distinct subject_ids")
     con = _duckdb_connection(cache_dir, "train_subject_ids")
     try:
-        sids_table = con.execute(
+        # fetchnumpy exists in every DuckDB release; fetch_arrow_table does not.
+        sid_array = con.execute(
             f"SELECT DISTINCT subject_id FROM read_parquet('{all_events_path.as_posix()}')"
-        ).fetch_arrow_table()
+        ).fetchnumpy()["subject_id"]
     finally:
         con.close()
-    sid_array = sids_table.column("subject_id").combine_chunks().to_numpy(zero_copy_only=False)
     keep = np.fromiter(
         (split_for_subject(int(s)) == "train" for s in sid_array),
         dtype=bool,

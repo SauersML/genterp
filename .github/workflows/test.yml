@@ -1,0 +1,31 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      # The CPU wheel keeps the job small; the CUDA pin in pyproject is for uv.
+      - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install -e . "pytest>=8" "ruff>=0.6"
+      - run: ruff check --select F .
+      - run: pytest -q --durations=10
