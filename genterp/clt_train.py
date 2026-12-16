@@ -33,7 +33,6 @@ CLT_FINAL_POINTER_FILE = "final_clt.json"
 CLT_CONFIG_FILE = "clt_config.json"
 CLT_STATE_FILE = "clt_state.pt"
 CLT_TRAINING_STATE_FILE = "clt_training_state.json"
-CLT_METRICS_FILE = "clt_metrics.jsonl"
 CLT_ARTIFACT_RE = re.compile(r"^(?:checkpoint|final)-(\d+)-[0-9a-f]+$")
 DEFAULT_STEPS = 10_000
 DEFAULT_EVAL_EVERY = 250

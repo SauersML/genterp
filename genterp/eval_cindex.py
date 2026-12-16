@@ -94,14 +94,6 @@ class DiseasePhenotype:
     min_occurrences: int = 2
     min_gap_days: float = 30.0
 
-    @property
-    def safe_key(self) -> str:
-        s = self.name.lower()
-        for ch in " ()'.,":
-            s = s.replace(ch, "_")
-        return s.strip("_")
-
-
 LANDMARK_AGE_MIN_DAYS = 40.0 * 365.25
 LANDMARK_AGE_MAX_DAYS = 85.0 * 365.25
 HORIZON_DAYS = 10.0 * 365.25

@@ -2,15 +2,10 @@
 
 from __future__ import annotations
 
-import atexit
-import faulthandler
 import json
 import os
 import re
 import shutil
-import signal
-import sys
-import traceback
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import asdict
@@ -31,7 +26,7 @@ from transformers.trainer_pt_utils import LengthGroupedSampler
 
 from genterp.data import AtomVocab, CohortDataset, EventStore, collate
 from genterp.modeling import Genterp, GenterpConfig
-from genterp.progress import ProgressLogger, count_parameters
+from genterp.progress import ProgressLogger, count_parameters, install_crash_diagnostics
 from genterp.runtime import TorchRuntime, accelerator_label, configure_torch_runtime
 from genterp.vocab import validate_atom_registry
 
@@ -41,54 +36,6 @@ _PROC = psutil.Process()
 def _rss_str() -> str:
     return f"RSS={_PROC.memory_info().rss/1e9:.2f}GB"
 
-
-def _install_crash_diagnostics() -> None:
-    """Same recipe as scripts/aou_etl.py: make non-OOM crashes loud.
-
-    The eval CohortDataset loading the events.parquet for the second time blew
-    the box's RAM ceiling and got SIGKILL'd silently. SIGKILL is uncatchable,
-    so the *mitigation* is to share the events store (see EventStore) — but
-    any *other* crash (segfault, unhandled exception, SIGTERM) should at least
-    print a Python traceback before exit. faulthandler covers segfaults/abort
-    signals; the signal handlers cover clean termination; sys.excepthook
-    catches anything that escapes the main module.
-    """
-    faulthandler.enable()
-    for name in ("SIGTERM", "SIGHUP", "SIGUSR1"):
-        sig = getattr(signal, name, None)
-        if sig is None:
-            continue
-        try:
-            faulthandler.register(sig, all_threads=True, chain=True)
-        except (ValueError, OSError):
-            pass
-
-    def _on_signal(signum: int, frame) -> None:
-        try:
-            label = signal.Signals(signum).name
-        except ValueError:
-            label = str(signum)
-        print(f"[train] FATAL: received {label} ({signum}); {_rss_str()}", file=sys.stderr, flush=True)
-        traceback.print_stack(frame)
-        sys.stderr.flush()
-        sys.exit(128 + signum)
-
-    for name in ("SIGTERM", "SIGHUP"):
-        sig = getattr(signal, name, None)
-        if sig is None:
-            continue
-        try:
-            signal.signal(sig, _on_signal)
-        except (ValueError, OSError):
-            pass
-
-    def _on_unhandled(exc_type, exc, tb) -> None:
-        print(f"[train] FATAL: unhandled {exc_type.__name__}: {exc}; {_rss_str()}", file=sys.stderr, flush=True)
-        traceback.print_exception(exc_type, exc, tb)
-        sys.stderr.flush()
-
-    sys.excepthook = _on_unhandled
-    atexit.register(lambda: print(f"[train] process exiting; final {_rss_str()}", file=sys.stderr, flush=True))
 
 RUNTIME_STATE_FILE = "genterp_runtime.json"
 FINAL_POINTER_FILE = "final_checkpoint.json"
@@ -149,15 +96,8 @@ SAVE_TOTAL_LIMIT = 3
 # C-index has stable sampling.
 EVAL_SUBSAMPLE_SIZE = 1024
 EVAL_SUBSAMPLE_SEED = 0
-# Cap the C-index cohort. The eligible test pool is ~30k+ subjects; scoring
-# every one of them every EVAL_STEPS dominates training wall-clock. But
-# Harrell's C power scales with *event count* per disease, not subject
-# count: a 1%-incidence cancer in 2k subjects only fires ~20 events, which
-# gives noisy per-disease estimates. 8192 hits ~80 events for a 1%-incidence
-# disease and ~800 for a 10%-incidence one — well-powered across the
-# leaderboard. Eval wall-clock at batch_size=16 ≈ 4-5 min per cycle, ~5%
-# of training time at the 2000-step cadence. Standalone eval_cindex /
-# eval_rollout CLIs leave the cap off (None) and score the full cohort.
+# C-index precision depends on events, not subjects: 8192 people give about 80
+# events for a 1% disease. The standalone evals score the full cohort.
 CINDEX_MAX_SUBJECTS_IN_LOOP = 8192
 # Bag-NLL auxiliary loss for same-time atom sets. This reuses the existing
 # mark projection weights; it does not add another model head. 0.0 keeps pure
@@ -288,8 +228,6 @@ class GenterpForCausalLM(transformers.PreTrainedModel):
         own = super().state_dict()
         actions: list[tuple[str, tuple[int, ...], tuple[int, ...], str]] = []
         filtered: dict[str, torch.Tensor] = {}
-        if ancestor_key not in state_dict and ancestor_key in own:
-            filtered[ancestor_key] = own[ancestor_key]
         for k, v in state_dict.items():
             if k not in own:
                 filtered[k] = v
@@ -344,22 +282,8 @@ class GenterpForCausalLM(transformers.PreTrainedModel):
             strict=False if actions else strict,
             assign=assign,
         )
-        # Post-load parameter sanity: scan all parameters and buffers for
-        # NaN/Inf entries. A previously-trained checkpoint that hit Adam
-        # instability (large grad spike → catastrophic update) may have
-        # NaN entries in specific weight rows even when the sum/mean of
-        # the whole tensor looks finite (NaN entries contaminate a few
-        # rows; the surrounding healthy rows hide them under
-        # ``param.sum()`` because NaN propagates only when those specific
-        # rows are read). Forward then produces NaN whenever an input
-        # routes through a contaminated weight row — exactly the symptom
-        # we have (training loss finite because grad masking keeps most
-        # backward steps clean, but eval forward hits the contaminated
-        # rows and produces NaN h_last).
-        #
-        # Sanitize in place: replace NaN/Inf with 0. Mark embedding rows
-        # that get zeroed for future debugging. Better to lose a few
-        # contaminated rows than to keep poisoning every forward.
+        # A NaN weight row poisons every input that reads it, so repair
+        # checkpoints written after a bad optimizer step.
         bad_param_count = 0
         bad_param_names: list[str] = []
         with torch.no_grad():
@@ -414,60 +338,7 @@ class VerboseTrainerProgressCallback(transformers.TrainerCallback):
     def _format_metrics(logs: dict[str, object] | None) -> str:
         if not logs:
             return "no metrics payload"
-        ordered = [
-            "loss",
-            "eval_loss",
-            "learning_rate",
-            "grad_norm",
-            "time_nll",
-            "mark_nll",
-            "value_nll",
-            "value_nll_max",
-            "value_z_abs_max",
-            "value_z_clip_pct",
-            "censor_nll",
-            "n_real",
-            "n_censor",
-            "n_mag",
-            "real_per_subject",
-            "censor_per_subject",
-            "mag_per_real",
-            "eval_runtime",
-            "eval_samples_per_second",
-            "eval_steps_per_second",
-            "eval_time_nll",
-            "eval_mark_nll",
-            "eval_value_nll",
-            "eval_value_nll_max",
-            "eval_value_z_abs_max",
-            "eval_value_z_clip_pct",
-            "eval_censor_nll",
-            "eval_n_real",
-            "eval_n_censor",
-            "eval_n_mag",
-            "eval_real_per_subject",
-            "eval_censor_per_subject",
-            "eval_mag_per_real",
-            "epoch",
-        ]
-        pieces = [f"{key}={logs[key]}" for key in ordered if key in logs]
-        pieces.extend(f"{key}={value}" for key, value in sorted(logs.items()) if key not in ordered)
-        alerts = []
-        n_censor = logs.get("n_censor")
-        if isinstance(n_censor, (int, float)) and n_censor == 0 and "loss" in logs:
-            alerts.append("NO_CENSOR_TOKENS")
-        eval_n_censor = logs.get("eval_n_censor")
-        if isinstance(eval_n_censor, (int, float)) and eval_n_censor == 0:
-            alerts.append("EVAL_NO_CENSOR_TOKENS")
-        value_nll_max = logs.get("value_nll_max")
-        if isinstance(value_nll_max, (int, float)) and value_nll_max > 8:
-            alerts.append("VALUE_OUTLIER")
-        eval_value_nll_max = logs.get("eval_value_nll_max")
-        if isinstance(eval_value_nll_max, (int, float)) and eval_value_nll_max > 8:
-            alerts.append("EVAL_VALUE_OUTLIER")
-        if alerts:
-            pieces.append(f"alerts={'+'.join(alerts)}")
-        return ", ".join(pieces)
+        return ", ".join(f"{key}={value}" for key, value in logs.items())
 
     def on_train_begin(self, args, state, control, **kwargs):
         total = int(state.max_steps or args.max_steps or 0)
@@ -481,12 +352,6 @@ class VerboseTrainerProgressCallback(transformers.TrainerCallback):
         return control
 
     def on_step_end(self, args, state, control, **kwargs):
-        """Lightweight per-step pulse: only update the progress counter.
-
-        We deliberately do NOT log on every step — at 8 it/s × 50K steps that's
-        50K lines of noise. The on_log callback fires at logging_steps cadence
-        and emits the per-step metrics; that's the user-visible signal.
-        """
         total = int(state.max_steps or args.max_steps or 0)
         self.logger.set_progress(int(state.global_step), total)
         return control
@@ -566,24 +431,10 @@ class GenterpTrainer(transformers.Trainer):
             self.args._n_gpu = 1
 
     def training_step(self, model, inputs, num_items_in_batch=None):
-        """Sanitize NaN/Inf gradients right after backward, before the trainer
-        applies ``clip_grad_norm_``.
+        """Zero non-finite gradient entries before the trainer clips.
 
-        ``torch.nn.utils.clip_grad_norm_`` computes the global norm across all
-        parameters and divides each gradient by that norm. If *any* parameter
-        has a single NaN/Inf entry in its gradient, the global norm is NaN,
-        the division produces NaN gradients across *every* parameter, and the
-        next ``optimizer.step()`` writes NaN into the corresponding weight
-        rows. This is the suspected mechanism by which the model accumulated
-        NaN parameter rows over training — value-head Student-t blowup or
-        full-vocab exact-mark logits producing one bad gradient is enough to
-        contaminate the whole model.
-
-        Fix: after backward, scan param.grad for NaN/Inf. Zero those entries
-        (the rest of the gradient stays valid). The optimizer applies a
-        smaller-than-intended update for that step instead of poisoning the
-        weights. Log when it fires so we can correlate with training metric
-        spikes. Cheap: one boolean reduction per parameter tensor.
+        One bad entry makes the global norm NaN, and clipping would then write
+        NaN into every parameter.
         """
         loss = super().training_step(model, inputs, num_items_in_batch=num_items_in_batch)
         dirty_count = 0
@@ -888,15 +739,7 @@ class GenterpTrainer(transformers.Trainer):
         super()._move_model_to_device(model, device)
 
     def evaluation_loop(self, *args, **kwargs):
-        """Augment HF's eval metrics with C-index per disease so the survival
-        head's external utility shows up alongside loss in trainer_state.json.
-
-        Runs once per N evaluation_loop calls (configurable via
-        `cindex_every_n_evals`). On the tiny cohort the extra cost is ~6s; on
-        full it's ~40s. Per-disease C-index and incidence rate are logged with
-        the `eval_` prefix so HF's log() routes them to log_history alongside
-        eval_loss and friends.
-        """
+        """Add per-disease C-index on the validation cohort to the eval metrics."""
         output = super().evaluation_loop(*args, **kwargs)
         if self._cindex_cohort is None:
             return output
@@ -912,12 +755,7 @@ class GenterpTrainer(transformers.Trainer):
                 else None
             )
             device = self.runtime.device if self.runtime is not None else next(self.model.parameters()).device
-            # Use the actively-trained model from accelerator-wrapped reference,
-            # not self.model which can be a stale snapshot in some HF Trainer +
-            # accelerator configurations. The in-loop C-index eval was returning
-            # bit-identical results across thousands of training steps because
-            # self.model was disconnected from the parameter tensors actually
-            # being updated by optimizer.step.
+            # self.model can be a stale copy; score the weights being trained.
             wrapped = getattr(self, "model_wrapped", None)
             if wrapped is not None and hasattr(self, "accelerator"):
                 try:
@@ -1385,7 +1223,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     tiny = args.tiny
 
-    _install_crash_diagnostics()
+    install_crash_diagnostics()
     setup = ProgressLogger("train_setup", total_units=17)
     setup.start_unit("configure torch runtime", "selecting accelerator, precision, optimizer, and dataloader settings")
     runtime = configure_torch_runtime()

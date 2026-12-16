@@ -13,20 +13,16 @@
 
 from __future__ import annotations
 
-import atexit
 import concurrent.futures
 import csv
 import datetime
-import faulthandler
 import hashlib
 import io
 import json
 import os
 import re
-import signal
 import sys
 import time
-import traceback
 import urllib.request
 import zipfile
 from collections.abc import Callable, Sequence
@@ -41,7 +37,7 @@ import pyarrow.parquet as pq
 from google.cloud import bigquery, bigquery_storage, storage
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from genterp.progress import ProgressLogger
+from genterp.progress import ProgressLogger, install_crash_diagnostics
 from genterp.vocab import build_atom_registry, collapse_targets, materialize_atom_indices, validate_atom_registry
 
 
@@ -51,102 +47,11 @@ _PROC = psutil.Process()
 def _mem_str() -> str:
     return f"RSS={_PROC.memory_info().rss / 1e9:.2f}GB"
 
-_WORK = ProgressLogger("aou_etl", total_units=11)
+_WORK = ProgressLogger("aou_etl", total_units=12)
 
 
 def _log(msg: str) -> None:
     _WORK.log(f"{msg} [{_mem_str()}]")
-
-
-def _log_version_banner() -> None:
-    """Loud, unambiguous statement of *which on-disk source* this process is running.
-
-    The "OLD code keeps showing up after I pushed" mystery happens when run.sh's
-    git reset succeeds but, for whatever reason (network FS lag, an open file
-    handle from a parent process, manual GENTERP_REEXEC=1 invocation that
-    skipped self-update), the .py we actually execute is from a different
-    commit. This banner makes that impossible to miss: every run logs the
-    source path, its mtime, byte size, and SHA-256 of the actual file contents.
-    Grep the log for VERSION_TAG to confirm what's running.
-    """
-    src_path = Path(__file__).resolve()
-    try:
-        data = src_path.read_bytes()
-        sha = hashlib.sha256(data).hexdigest()[:16]
-        size = len(data)
-        mtime = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(src_path.stat().st_mtime))
-    except OSError as exc:
-        _log(f"VERSION_TAG: source-readable-failed path={src_path} exc={exc.__class__.__name__}")
-        return
-    _log(f"VERSION_TAG: path={src_path} size={size} mtime={mtime} sha256_16={sha}")
-    # If the chunked-sort marker is missing, the source on disk is stale.
-    if b"FINAL_EVENTS_SHARDS" not in data:
-        _log("VERSION_TAG: WARNING: FINAL_EVENTS_SHARDS marker absent — running pre-chunked-sort code")
-
-
-def _install_crash_diagnostics() -> None:
-    """Make non-OOM crashes loud and OOM crashes diagnosable after the fact.
-
-    What this covers:
-      * faulthandler.enable: prints a C-level traceback to stderr on SIGSEGV,
-        SIGFPE, SIGABRT, SIGBUS, SIGILL — the polars/pyarrow Rust panic surface.
-      * faulthandler.register on SIGTERM/SIGHUP: dumps a Python traceback when
-        we get terminated cleanly (e.g. parent shell hangup, job manager kill).
-      * sys.excepthook: catches the last unhandled Python exception so it lands
-        in the same _log channel as every other line. Otherwise Trainer-style
-        async output ordering can hide the traceback above the prompt return.
-      * atexit: logs the final RSS so a graceful exit leaves a footprint.
-
-    What this does NOT cover: SIGKILL from the kernel OOM-killer. Nothing
-    in-process can catch SIGKILL — the only mitigation is to not run
-    memory-hungry steps locally. That's why ``own_counts`` was moved off
-    polars and onto BigQuery in the same change as installing this.
-    """
-    faulthandler.enable()
-    for sig_name in ("SIGTERM", "SIGHUP", "SIGUSR1"):
-        sig = getattr(signal, sig_name, None)
-        if sig is None:
-            continue
-        try:
-            faulthandler.register(sig, all_threads=True, chain=True)
-        except (ValueError, OSError):
-            pass
-
-    def _on_signal(signum: int, frame) -> None:
-        try:
-            name = signal.Signals(signum).name
-        except ValueError:
-            name = str(signum)
-        _log(f"FATAL: received {name} ({signum}); flushing logs and exiting")
-        traceback.print_stack(frame)
-        sys.stdout.flush()
-        sys.stderr.flush()
-        sys.exit(128 + signum)
-
-    for sig_name in ("SIGTERM", "SIGHUP"):
-        sig = getattr(signal, sig_name, None)
-        if sig is None:
-            continue
-        try:
-            signal.signal(sig, _on_signal)
-        except (ValueError, OSError):
-            pass
-
-    def _on_unhandled(exc_type, exc, tb) -> None:
-        _log(f"FATAL: unhandled {exc_type.__name__}: {exc}")
-        traceback.print_exception(exc_type, exc, tb)
-        sys.stdout.flush()
-        sys.stderr.flush()
-
-    sys.excepthook = _on_unhandled
-
-    def _on_exit() -> None:
-        try:
-            _log(f"process exiting; final {_mem_str()}")
-        except Exception:
-            pass
-
-    atexit.register(_on_exit)
 
 
 _BQ_JOB_CACHE_DIR: Path | None = None
@@ -633,22 +538,6 @@ def _arrow_to_polars(arrow_table, label: str) -> pl.DataFrame:
     return df
 
 
-def _sink_parquet(lf: pl.LazyFrame, path: Path, label: str) -> None:
-    """Streaming sink: never materialize the full frame in memory."""
-    if path.exists():
-        _log(f"cache hit:  {path.name} ({path.stat().st_size/1e9:.2f}GB)")
-        return
-    _log(f"sink:       {path.name} (streaming)")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    if tmp.exists():
-        tmp.unlink()
-    t0 = time.monotonic()
-    lf.sink_parquet(tmp, compression="zstd")
-    tmp.replace(path)
-    _log(f"sunk:       {path.name} ({path.stat().st_size/1e9:.2f}GB) in {time.monotonic() - t0:.1f}s")
-
-
 def _sweep_stale_tmp(cache_dir: Path) -> None:
     """Delete ``*.tmp`` artifacts from previously crashed runs.
 
@@ -670,69 +559,6 @@ def _sweep_stale_tmp(cache_dir: Path) -> None:
             continue
     if swept:
         _log(f"swept {swept} stale .tmp file(s) from {cache_dir.name}, freed {bytes_freed/1e9:.2f}GB")
-
-
-def _summarize_cache_state(out_dir: Path, cache_dir: Path) -> None:
-    """Print a single block of HIT/MISS status for every artifact this run will produce.
-
-    Anything tagged HIT below will short-circuit its build step at the cache layer.
-    Anything MISS will be computed fresh; if a build step crashes, its BQ job-id
-    (under ``cache_dir/bq_jobs/``) is still recorded so the next run reuses BQ's
-    server-cached result rather than re-billing the same query.
-    """
-    candidates: list[tuple[str, Path]] = [
-        ("publish", out_dir / "events.parquet"),
-        ("publish", out_dir / "subjects.parquet"),
-        ("publish", out_dir / "vocab.json"),
-        ("publish", out_dir / "value_stats.json"),
-        ("cache", cache_dir / "all_events.parquet"),
-        ("cache", cache_dir / PERSONS_CACHE_FILE),
-        ("cache", cache_dir / "censor.parquet"),
-        ("cache", cache_dir / "concept_codes.json"),
-    ]
-    # Match keyed paths by stable prefix — keys aren't known until later steps run.
-    keyed_prefixes = [
-        "own_counts-",
-        "string_value_counts-",
-        "coverage_and_ancestors-",
-        "collapsed_vocab-",
-        "value_stats-",
-        "events-",
-        "subjects-",
-    ]
-    matched_by_prefix: dict[str, list[Path]] = {p: [] for p in keyed_prefixes}
-    if cache_dir.exists():
-        for entry in cache_dir.iterdir():
-            for prefix in keyed_prefixes:
-                if entry.name.startswith(prefix):
-                    matched_by_prefix[prefix].append(entry)
-                    break
-
-    _log("cache state at run start:")
-    n_hit = n_miss = 0
-    for kind, path in candidates:
-        if path.exists():
-            n_hit += 1
-            unit = "GB" if path.stat().st_size >= 1e9 else "MB"
-            size = path.stat().st_size / (1e9 if unit == "GB" else 1e6)
-            _log(f"  [{kind:7s}] HIT  {path.name} ({size:.2f}{unit})")
-        else:
-            n_miss += 1
-            _log(f"  [{kind:7s}] MISS {path.name}")
-    for prefix, entries in matched_by_prefix.items():
-        if entries:
-            for entry in sorted(entries):
-                unit = "GB" if entry.stat().st_size >= 1e9 else "MB"
-                size = entry.stat().st_size / (1e9 if unit == "GB" else 1e6)
-                _log(f"  [keyed  ] HIT  {entry.name} ({size:.2f}{unit})")
-                n_hit += 1
-        else:
-            _log(f"  [keyed  ] MISS {prefix}*")
-            n_miss += 1
-
-    job_cache = cache_dir / "bq_jobs"
-    n_jobs = sum(1 for _ in job_cache.iterdir()) if job_cache.exists() else 0
-    _log(f"cache state summary: {n_hit} hits, {n_miss} misses, {n_jobs} BQ job-ids on file for resume")
 
 
 def _publish(source: Path, dest: Path) -> None:
@@ -2041,8 +1867,7 @@ def main(argv: list[str] | None = None) -> None:
     global TINY
     TINY = args.tiny
 
-    _install_crash_diagnostics()
-    _log_version_banner()
+    install_crash_diagnostics()
     _WORK.start_unit("validate AoU CDR configuration", "reading WORKSPACE_CDR and preparing output paths")
     cdr = os.environ.get("WORKSPACE_CDR")
     if not cdr:
@@ -2059,7 +1884,6 @@ def main(argv: list[str] | None = None) -> None:
     if TINY:
         _log(f"--tiny active: sampling 1/{TINY_PERSON_MOD} of person_ids end-to-end")
     _sweep_stale_tmp(cache_dir)
-    _summarize_cache_state(out_dir, cache_dir)
     _WORK.finish_unit("validate AoU CDR configuration", f"out_dir={out_dir} cache_dir={cache_dir}")
     client_instance: bigquery.Client | None = None
 
@@ -2079,14 +1903,7 @@ def main(argv: list[str] | None = None) -> None:
     _stream_query_to_parquet(client(), _all_events_sql(cdr), "all_events", all_events_path)
     _WORK.finish_unit("pull all events (combined, unsorted)", f"path={all_events_path.name}")
 
-    _WORK.start_unit("build lazy event scan", "scanning all-events parquet as a lazy frame")
     source_key = _path_fingerprint(all_events_path)
-    events_lf = pl.scan_parquet(str(all_events_path)).select(
-        ["subject_id", "time_seconds", "code", "cid", "value"]
-    )
-    _log(f"source event fingerprint={source_key}")
-    _WORK.finish_unit("build lazy event scan", f"source_key={source_key}")
-
     _WORK.start_unit(
         "count distinct subjects per source concept",
         "COUNT(DISTINCT person_id) GROUP BY cid at BigQuery — local polars n_unique on 1B rows OOM'd",
@@ -2257,13 +2074,6 @@ def main(argv: list[str] | None = None) -> None:
         stats = _cached_value_stats(all_events_path, atom_idx, cache_dir, source_key, vocab_key)
         _write_json(published_stats, stats)
         _WORK.finish_unit("compute per-atom value stats", f"magnitude-bearing atoms={len(stats):,} vocab_key={vocab_key}")
-
-    # Free polars LazyFrame state before the big DuckDB op so we don't carry
-    # polars working memory through the sort. The downstream offsets step opens
-    # a fresh scan on the final parquet anyway.
-    del events_lf
-    import gc
-    gc.collect()
 
     _WORK.start_unit(
         "filter and sort final events",
