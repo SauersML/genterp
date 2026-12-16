@@ -142,10 +142,12 @@ def add_a_code(home):
     (etl / "atom_registry.json").write_text(json.dumps(registry))
 
 
-def start(side, root, home, step):
+def start(side, root, home, step, processes=1):
     env = {**os.environ, "HOME": str(home), "OMP_NUM_THREADS": "1", "PYTHONPATH": str(root), "HF_HUB_OFFLINE": "1", "PYTHONHASHSEED": "0",
            "MKL_CBWR": "COMPATIBLE", "MKL_NUM_THREADS": "1", "ATEN_CPU_CAPABILITY": "default", "OPENBLAS_NUM_THREADS": "1"}
-    done = subprocess.run([sys.executable, "-c", RUNNER, *step], cwd=root, env=env, capture_output=True, text=True)
+    runner = home.parent / "runner.py"; runner.write_text(RUNNER)
+    launch = ["-c", RUNNER] if processes == 1 else ["-m", "torch.distributed.run", "--standalone", f"--nproc_per_node={processes}", str(runner)]
+    done = subprocess.run([sys.executable, *launch, *step], cwd=root, env=env, capture_output=True, text=True)
     print(side, *step, "exit", done.returncode, "lines printed", done.stdout.count("\n") + done.stderr.count("\n"), flush=True)
     return done
 
@@ -216,7 +218,14 @@ from collections import Counter
 last = lambda k: k.split("/")[-1] if not k.split("/")[-1].isdigit() else "/".join(k.split("/")[-2:])
 for word, a, b in (("only from the old code", old, new), ("only from the new code", new, old)):
     print(word, dict(Counter(re.sub(r"\d+", "N", k.split(" ")[0]) + " " + last(k) for k in a.keys() - b.keys()).most_common(60)))
-bad = sorted(k for k in (old.keys() & new.keys()) - unsteady if old[k] != new[k] and not k.endswith("/bootstrap_resamples"))
+# Named on purpose: options that are written differently and do not change the training on a CPU.
+MEANT = re.compile(r"training_args\.bin .*/(label_names|_n_gpu|gradient_checkpointing_kwargs)(/|$)|genterp_runtime\.json ")
+differ = sorted(k for k in (old.keys() & new.keys()) - unsteady if old[k] != new[k])
+bad = [k for k in differ if not MEANT.search(k)]
+print("different on purpose:", dict(Counter(f"{last(k)}: {old[k]} -> {new[k]}" for k in differ if MEANT.search(k))))
+evals = [v for k, v in new.items() if re.search(r"/log_history/\d+/eval_loss$", k)]
+print("validation losses logged, old and new code:", sum("/eval_loss" in k and "log_history" in k for k in old), len(evals), evals[:6])
+if not evals: bad.append("no validation loss")
 for f in ("cindex_results", "cindex_rollout_results"):
     seen = [v for k, v in new.items() if f in k and re.search(r"/c_index(_lo|_hi)?$", k)]
     print(f, "C-indices and limits:", len(seen), "of them numbers:", sum(v != "None" for v in seen), seen[:12])
@@ -237,12 +246,17 @@ f.write_text(text.replace("CASE_GAP_DAYS = 30.0", "CASE_GAP_DAYS = 300.0"))
 shutil.copytree(out / "new", wrong_home)
 right = everything(out / "new")
 start("right rule, once more,", new_root, wrong_home, ["cindex"])
-repeated = everything(wrong_home); moved = sum(right[k] != repeated.get(k) for k in right if "cindex" in k)
-print("values that differ with the right rule:", moved)
+# Only the file that this step writes: the others are copies, with the path of the folder they came from.
+MADE = "cindex_results.json "
+repeated = everything(wrong_home)
+for k in right:
+    if "cindex" in k and right[k] != repeated.get(k): print("MOVED", k, "|", right[k][:150], "|", str(repeated.get(k))[:150])
+moved = sum(right[k] != repeated.get(k) for k in right if MADE in k)
+print("values that differ with the right rule:", moved, "of", sum(MADE in k for k in right))
 if moved: bad.append("the control is not repeatable")
 if start("wrong rule", wrong_root, wrong_home, ["cindex"]).returncode: bad.append("wrong rule did not run")
 wrong = everything(wrong_home)
-noticed = sum(right[k] != wrong.get(k) for k in right if "cindex" in k)
+noticed = sum(right[k] != wrong.get(k) for k in right if MADE in k)
 print("values that differ with a wrong case rule:", noticed)
 if not noticed: bad.append("the comparison sees nothing")
 for side, root in (("old", old_root), ("new", new_root)):
@@ -259,5 +273,24 @@ for side, root in (("old", old_root), ("new", new_root)):
     skipped = "shape mismatch" in done.stdout + done.stderr
     print("   ", side, "code trained", "WITHOUT its ancestor table" if skipped else "with its ancestor table")
     if side == "new" and (skipped or done.returncode): bad.append("retired atom")
+# Two processes, as accelerate starts them on a machine with two GPUs.
+two = {}
+for side, root in (("old", old_root), ("again", old_root), ("new", new_root)):
+    home = out / f"two-{side}"; home.mkdir(); make_etl(home)
+    start(side, root, home, ["ancestors"])
+    done = start(side + ", two processes,", root, home, ["train", "30", "0"], processes=2)
+    if done.returncode:
+        print((done.stdout + done.stderr)[-3000:])
+        if side == "new": bad.append("two processes")
+    two[side] = everything(home)
+shared = [k for k in two["old"].keys() & two["new"].keys() if two["old"][k] == two["again"].get(k) and not MEANT.search(k)]
+apart = [k for k in shared if two["old"][k] != two["new"][k]]
+print("two processes:", len(shared), "values in both and repeatable,", sum("model.safetensors" in k for k in shared), "of them weights;", len(apart), "different")
+for k in sorted(apart)[:30]: print("DIFFERENT with two processes", k, "|", two["old"][k][:120], "|", two["new"][k][:120])
+alone = sum(new.get(k) != two["new"].get(k) for k in two["new"] if "checkpoint-30/model.safetensors" in k)
+print("weights after 30 steps that differ between one process and two:", alone)
+if apart or not any("model.safetensors" in k for k in shared): bad.append("two processes differ")
+if not alone: bad.append("two processes trained like one")
+print("REASONS", bad)
 print("END", "failed" if bad else "passed")
 sys.exit(bool(bad))

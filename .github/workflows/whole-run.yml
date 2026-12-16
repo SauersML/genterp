@@ -25,6 +25,9 @@ jobs:
       - run: git worktree add -q ../before b6157d7
       - name: tests
         run: ruff check --select F genterp scripts tests && python -m pytest -q
+      - name: made-up machines
+        if: always()
+        run: python runtime_same.py ../before .
       - name: cells
         if: always()
         run: |
