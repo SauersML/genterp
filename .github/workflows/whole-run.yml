@@ -23,5 +23,10 @@ jobs:
       - run: pip install -q torch --index-url https://download.pytorch.org/whl/cpu
       - run: pip install -q einops numpy polars pyarrow scikit-learn scikit-survival duckdb psutil transformers accelerate datasets
       - run: |
-          git worktree add -q ../before 729d906
+          pip install -q "pytest>=8" "ruff>=0.6"
+          ruff check --select F genterp scripts tests
+          python -m pytest -q
+      - if: always()
+        run: |
+          git worktree add -q ../before 1a0cffe
           python whole_run.py ../before . ../out

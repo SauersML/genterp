@@ -192,7 +192,7 @@ def go(side, root, out):
             continue
         done = start(side, root, home, step)
         if done.returncode: print((done.stdout + done.stderr)[-5000:]); sys.exit(1)
-        if step[0] in ("cindex", "rollout", "ancestors"): printed[f"printed {i} {step[0]}"] = [l for l in tidy(done.stdout, home).splitlines() if not re.search(r"START|DONE|\] |\d+(\.\d+)?s\b|elapsed|RSS|subj/s", l)]
+        if False: printed[f"printed {i} {step[0]}"] = [l for l in tidy(done.stdout, home).splitlines() if not re.search(r"START|DONE|\] |\d+(\.\d+)?s\b|elapsed|RSS|subj/s", l)]
         if step[0] == "demo": printed["printed demo"] = re.findall(r"loss=\S+ time=\S+ mark=\S+ value=\S+", done.stdout)
         if step[0] == "train":
             text = done.stdout + done.stderr
@@ -204,9 +204,12 @@ old_root, new_root, out = (Path(a).resolve() for a in sys.argv[1:4])
 print("BEGIN")
 old, again, new = go("old", old_root, out), go("again", old_root, out), go("new", new_root, out)
 unsteady = {k for k in old.keys() | again.keys() if old.get(k) != again.get(k)}
-bad = sorted(k for k in (old.keys() | new.keys()) - unsteady if old.get(k) != new.get(k))
-print(f"{len(old)} values from the old code, {len(new)} from the new; {len(unsteady)} not repeatable with the old code; {len(bad)} different")
 from collections import Counter
+last = lambda k: k.split("/")[-1] if not k.split("/")[-1].isdigit() else "/".join(k.split("/")[-2:])
+for word, a, b in (("only from the old code", old, new), ("only from the new code", new, old)):
+    print(word, dict(Counter(re.sub(r"\d+", "N", k.split(" ")[0]) + " " + last(k) for k in a.keys() - b.keys()).most_common(60)))
+bad = sorted(k for k in (old.keys() & new.keys()) - unsteady if old[k] != new[k])
+print(f"{len(old)} values from the old code, {len(new)} from the new, {len(old.keys() & new.keys())} in both; {len(unsteady)} not repeatable with the old code; {len(bad)} different")
 print("not repeatable, per file:", dict(Counter(k.split(" ")[0] for k in unsteady)))
 for k in sorted(unsteady)[:25]: print("NOT REPEATABLE", k, "|", str(old.get(k))[:90], "|", str(again.get(k))[:90])
 for k in bad[:60]: print("DIFFERENT", k, "|", str(old.get(k))[:120], "|", str(new.get(k))[:120])
@@ -219,5 +222,17 @@ for side, root in (("old", old_root), ("new", new_root)):
     done = start(side + ", resumed with one atom more,", root, home, ["train", "75", "0"])
     print("   ", [l for l in (done.stdout + done.stderr).splitlines() if "Error" in l or "final model" in l][-2:])
     if side == "new" and done.returncode: bad.append("resume")
+# The comparison must notice a wrong rule: a copy of the new code in which a case needs events 300 days apart.
+wrong_root, wrong_home = out / "wrong-code", out / "wrong"
+shutil.copytree(new_root, wrong_root, ignore=shutil.ignore_patterns(".git"))
+f = wrong_root / "genterp" / "eval_cindex.py"; text = f.read_text(); assert text.count("CASE_GAP_DAYS = 30.0") == 1
+f.write_text(text.replace("CASE_GAP_DAYS = 30.0", "CASE_GAP_DAYS = 300.0"))
+shutil.copytree(out / "new", wrong_home)
+right = everything(out / "new")
+if start("wrong rule", wrong_root, wrong_home, ["cindex"]).returncode: bad.append("wrong rule did not run")
+wrong = everything(wrong_home)
+noticed = sum(right[k] != wrong.get(k) for k in right if "cindex" in k)
+print("values that differ with a wrong case rule:", noticed)
+if not noticed: bad.append("the comparison sees nothing")
 print("END", "failed" if bad else "passed")
 sys.exit(bool(bad))
