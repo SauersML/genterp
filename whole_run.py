@@ -220,8 +220,17 @@ for word, a, b in (("only from the old code", old, new), ("only from the new cod
     print(word, dict(Counter(re.sub(r"\d+", "N", k.split(" ")[0]) + " " + last(k) for k in a.keys() - b.keys()).most_common(60)))
 # Named on purpose: options that are written differently and do not change the training on a CPU.
 MEANT = re.compile(r"training_args\.bin .*/(label_names|_n_gpu|gradient_checkpointing_kwargs)(/|$)|genterp_runtime\.json ")
-differ = sorted(k for k in (old.keys() & new.keys()) - unsteady if old[k] != new[k])
-bad = [k for k in differ if not MEANT.search(k)]
+# Averages of the logged loss parts: once in 32 bits and now in 64, so only their last digits may differ.
+PART = re.compile(r"/log_history/\d+/(eval_)?(time_nll|mark_nll|value_nll|value_nll_max|value_z_\w+|censor_nll|n_\w+|\w+_per_\w+|group_\S+|worst_group_time_nll)$")
+def near(a, b):
+    try: return abs(float(a) - float(b)) <= 2e-6 * max(abs(float(a)), abs(float(b)))
+    except ValueError: return False
+rounded = [k for k in (old.keys() & new.keys()) - unsteady if old[k] != new[k] and PART.search(k) and near(old[k], new[k])]
+print("logged averages:", sum(bool(PART.search(k)) for k in old.keys() & new.keys()), "in both,", len(rounded), "differ in the last digits only")
+if not any(PART.search(k) for k in new): bad_parts = ["no logged averages"]
+else: bad_parts = []
+differ = sorted(k for k in (old.keys() & new.keys()) - unsteady - set(rounded) if old[k] != new[k])
+bad = [k for k in differ if not MEANT.search(k)] + bad_parts
 print("different on purpose:", dict(Counter(f"{last(k)}: {old[k]} -> {new[k]}" for k in differ if MEANT.search(k))))
 evals = [v for k, v in new.items() if re.search(r"/log_history/\d+/eval_loss$", k)]
 print("validation losses logged, old and new code:", sum("/eval_loss" in k and "log_history" in k for k in old), len(evals), evals[:6])
@@ -284,7 +293,18 @@ for side, root in (("old", old_root), ("again", old_root), ("new", new_root)):
         if side == "new": bad.append("two processes")
     two[side] = everything(home)
 shared = [k for k in two["old"].keys() & two["new"].keys() if two["old"][k] == two["again"].get(k) and not MEANT.search(k)]
-apart = [k for k in shared if two["old"][k] != two["new"][k]]
+apart = [k for k in shared if two["old"][k] != two["new"][k] and not PART.search(k)]
+# Subjects behind the logged group losses: one process sees all, and of two each sees half.
+def scored(values):
+    seen = {}
+    for k, v in values.items():
+        m = re.search(r"trainer_state\.json .*/log_history/(\d+)/eval_group_sex_\w+_n$", k)
+        if m and "checkpoint-30" in k: seen[m[1]] = seen.get(m[1], 0) + float(v)
+    return sorted(seen.values())
+people = {"one": scored(new), "two, old code": scored(two["old"]), "two, new code": scored(two["new"])}
+print("subjects behind the group losses of each evaluation:", people)
+if not people["two, new code"] or min(people["two, new code"]) < max(people["one"] or [1e9]): bad.append("subjects missing with two processes")
+if people["two, old code"] and max(people["two, old code"]) >= max(people["one"]): bad.append("the old code had them all: this check sees nothing")
 print("two processes:", len(shared), "values in both and repeatable,", sum("model.safetensors" in k for k in shared), "of them weights;", len(apart), "different")
 for k in sorted(apart)[:30]: print("DIFFERENT with two processes", k, "|", two["old"][k][:120], "|", two["new"][k][:120])
 alone = sum(new.get(k) != two["new"].get(k) for k in two["new"] if "checkpoint-30/model.safetensors" in k)
