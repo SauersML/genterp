@@ -1,15 +1,7 @@
 """Monte-Carlo trajectory C-index — the model is asked to *simulate*, not integrated.
 
-Why this exists
----------------
-``eval_cindex.py`` extracts disease risk via a closed-form integral that
-freezes ``h_last`` for the full 10-year horizon and convolves the marked-TPP
-density with the disease's atom-set marginals. The stationarity assumption
-on the hidden state — the patient's representation doesn't drift over a
-decade — is the largest single source of slack in the eval and it has no
-analogue in the training objective.
-
-This module replaces that integral with the model's own generative dynamics:
+``eval_cindex.py`` integrates the risk in closed form and holds the hidden state
+fixed for ten years. This module lets the model simulate instead:
 
   1. For every eligible subject, replicate the prefix to N parallel chains.
   2. At each step every chain samples (Δt, mark) from the TPP head and
@@ -25,19 +17,9 @@ per year that happens long before the horizon, so the share of chains cut
 short is reported as ``unfinished_chain_frac``. A long-horizon C-index with a
 high share really measures a shorter window.
 
-Because the hidden state evolves as the model imagines events, the rollout
-naturally captures cascades (a sampled diagnosis early in the trajectory
-reshapes everything after it), competing risks (whichever disease the
-chain commits to first wins), and tail-of-time-density expressiveness
-that the analytic survival convolution can't reach.
+So one sampled diagnosis can lead to the next, and competing risks compete.
 
-Public API
-----------
-- ``run_rollout_cindex(model, cohort, ...)`` → ``dict`` with the same per-
-  disease schema as :func:`genterp.eval_cindex.run_cindex` (drop-in for
-  dashboards).
-- ``python -m genterp.eval_rollout``         # full
-- ``python -m genterp.eval_rollout --tiny``  # tiny
+Run it with ``python -m genterp.eval_rollout``, or add ``--tiny``.
 """
 
 from __future__ import annotations
@@ -68,36 +50,18 @@ from genterp.progress import ProgressLogger
 from genterp.runtime import accelerator_label, configure_torch_runtime
 from genterp.train import GenterpForCausalLM, ensure_loaded_ancestors, final_model_path
 
-# Rollout cost knobs — set as module constants so the CLI stays flag-free.
-# n_chains × subject_batch is the effective batch size for decode forwards;
-# memory scales linearly with that product. Defaults tuned for a single
-# 32-GB GPU at production prefix lengths.
+# Memory grows with N_CHAINS * SUBJECT_BATCH; these fit a 32-GB GPU.
 N_CHAINS = 64
 MAX_STEPS = 80
 SUBJECT_BATCH = 4
 MAX_SUBJECTS = 0       # 0 = all eligible
 BOOTSTRAP_RESAMPLES = 500
-# Multi-horizon snapshots. Each rollout chain runs to the longest horizon
-# and records disease hits cumulatively for each shorter horizon along the
-# way. Tells us how the model's discrimination scales with prediction
-# window — flat across horizons means general model strength; degrading
-# with horizon means the simulator drifts; improving with horizon means
-# the early steps are noisy.
+# Each chain runs to the longest horizon and is read off at the shorter ones.
 HORIZON_YEARS: tuple[float, ...] = (1.0, 3.0, 5.0, 10.0)
-# Legacy public names kept as aliases so external callers don't break.
-DEFAULT_N_CHAINS = N_CHAINS
-DEFAULT_MAX_STEPS = MAX_STEPS
-DEFAULT_SUBJECT_BATCH = SUBJECT_BATCH
-DEFAULT_MAX_SUBJECTS = MAX_SUBJECTS
 
 
 def _expand_to_chains(batch: dict, n_chains: int, device: torch.device) -> dict:
-    """Replicate each subject's batch row to ``n_chains`` parallel chains.
-
-    No extra event-axis padding is needed here: the KV-cached decode pathway
-    grows its cache one position at a time inside the model, so per-row event
-    tensors can stay sized to the prefix only.
-    """
+    """Repeat each subject's row ``n_chains`` times."""
     def rep(x: torch.Tensor) -> torch.Tensor:
         return x.repeat_interleave(n_chains, dim=0).to(device, non_blocking=device.type == "cuda")
 
@@ -142,16 +106,8 @@ def _rollout_subject_batch(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run KV-cached rollouts for one subject mini-batch.
 
-    Returns ``(risk, unfinished)``. ``risk`` has shape ``(B, n_horizons,
-    n_diseases)`` — risk per disease at each of the supplied prediction-window
-    lengths. ``unfinished`` (B,) is the share of each subject's chains that
-    ran out of steps before the longest horizon. The chain runs to the
-    longest horizon; intermediate snapshots are captured cumulatively along
-    the way, so the per-step cost is the same as a single-horizon rollout.
-
-    One full prefix forward populates the KV cache; subsequent steps are
-    single-query decodes that append one (k, v) per layer per step. Cost
-    scales linearly in max_steps instead of quadratically.
+    Returns ``(risk, unfinished)``: the risk by subject, horizon and disease, and
+    each subject's share of chains that ran out of steps before the longest horizon.
     """
     inner = model.model
     B = int(batch["event_atoms"].shape[0])
@@ -167,17 +123,10 @@ def _rollout_subject_batch(
         1, (expanded["length"].clamp(min=1) - 1).unsqueeze(1)
     ).squeeze(1)
     landmark_age = expanded["landmark_age"]
-    # Sort horizon offsets so the LAST one is the rollout limit and earlier
-    # ones are intermediate snapshots. Use the original index order to
-    # restore the caller's horizon order in the returned tensor.
-    sorted_offsets = sorted(enumerate(horizon_offsets_days), key=lambda iv: iv[1])
-    sort_idx = torch.tensor([i for i, _ in sorted_offsets], device=device, dtype=torch.long)
-    offsets_sorted = torch.tensor(
-        [v for _, v in sorted_offsets], device=device, dtype=landmark_age.dtype,
-    )
-    max_horizon_age = landmark_age + float(offsets_sorted[-1].item())
+    offsets = torch.tensor(horizon_offsets_days, device=device, dtype=landmark_age.dtype)
+    max_horizon_age = landmark_age + float(offsets.max().item())
     # (n_horizons, BC): per-chain absolute age at each horizon boundary.
-    horizon_ages = landmark_age.unsqueeze(0) + offsets_sorted.unsqueeze(1)
+    horizon_ages = landmark_age.unsqueeze(0) + offsets.unsqueeze(1)
 
     disease_hit = torch.zeros(n_horizons, BC, n_diseases, dtype=torch.bool, device=device)
     finished = torch.zeros(BC, dtype=torch.bool, device=device)
@@ -213,29 +162,17 @@ def _rollout_subject_batch(
             & (new_age.unsqueeze(0) <= horizon_ages)
         )
 
-        # Per-event disease membership.
-        # mark may carry junk values for dead chains but we mask them out via
-        # advance_mask below; gather all rows uniformly.
-        event_hits = atom_to_disease[mark]  # (BC, n_diseases) bool
-        # Broadcast to (n_horizons, BC, n_diseases) and AND with horizon mask.
-        gated_hits = event_hits.unsqueeze(0) & in_horizon_h.unsqueeze(-1)
-        disease_hit = disease_hit | gated_hits
+        event_hits = atom_to_disease[mark]  # (BC, n_diseases); in_horizon_h leaves out dead chains
+        disease_hit = disease_hit | (event_hits.unsqueeze(0) & in_horizon_h.unsqueeze(-1))
 
         with ac_ctx:
             h_last = decode_step(inner, cache, mark, new_age, advance_mask=in_max_horizon)
         current_age = torch.where(in_max_horizon, new_age, current_age)
         finished = finished | (new_age > max_horizon_age)
 
-    # Mean over chains → risk per (subject, horizon, disease)
-    risk_sorted = (
-        disease_hit.view(n_horizons, B, n_chains, n_diseases).float().mean(dim=2)
-    )  # (n_horizons, B, n_diseases) in SORTED horizon order
-    risk_sorted = risk_sorted.transpose(0, 1)  # (B, n_horizons_sorted, n_diseases)
-    # Restore caller's original horizon order.
-    inverse = torch.empty_like(sort_idx)
-    inverse[sort_idx] = torch.arange(n_horizons, device=device, dtype=torch.long)
+    risk = disease_hit.view(n_horizons, B, n_chains, n_diseases).float().mean(dim=2)
     unfinished = (~finished).view(B, n_chains).float().mean(dim=1)
-    return risk_sorted.index_select(dim=1, index=inverse), unfinished
+    return risk.transpose(0, 1), unfinished
 
 
 @torch.no_grad()
@@ -245,10 +182,10 @@ def score_rollout_risks(
     *,
     device: torch.device,
     autocast_dtype: torch.dtype | None = None,
-    n_chains: int = DEFAULT_N_CHAINS,
-    max_steps: int = DEFAULT_MAX_STEPS,
-    subject_batch: int = DEFAULT_SUBJECT_BATCH,
-    max_subjects: int = DEFAULT_MAX_SUBJECTS,
+    n_chains: int = N_CHAINS,
+    max_steps: int = MAX_STEPS,
+    subject_batch: int = SUBJECT_BATCH,
+    max_subjects: int = MAX_SUBJECTS,
     horizon_years: tuple[float, ...] = HORIZON_YEARS,
     progress_every: int = 0,
 ) -> tuple[np.ndarray, np.ndarray, float]:
@@ -328,10 +265,10 @@ def run_rollout_cindex(
     *,
     device: torch.device,
     autocast_dtype: torch.dtype | None = None,
-    n_chains: int = DEFAULT_N_CHAINS,
-    max_steps: int = DEFAULT_MAX_STEPS,
-    subject_batch: int = DEFAULT_SUBJECT_BATCH,
-    max_subjects: int = DEFAULT_MAX_SUBJECTS,
+    n_chains: int = N_CHAINS,
+    max_steps: int = MAX_STEPS,
+    subject_batch: int = SUBJECT_BATCH,
+    max_subjects: int = MAX_SUBJECTS,
     bootstrap_resamples: int = DEFAULT_BOOTSTRAP_RESAMPLES,
     horizon_years: tuple[float, ...] = HORIZON_YEARS,
     rng_seed: int = 0,
@@ -339,12 +276,8 @@ def run_rollout_cindex(
 ) -> dict[str, dict[str, object]]:
     """Per-disease Harrell's C from rollout risks at each requested horizon.
 
-    Returns a dict keyed by disease name. Each entry now carries a
-    ``per_horizon`` list of `{horizon_years, c_index, c_index_lo, c_index_hi,
-    n_pairs, events}` so the leaderboard can show e.g. 1y / 3y / 5y / 10y
-    side-by-side. The top-level ``c_index`` / ``n_pairs`` fields still reflect
-    the longest horizon for backwards compatibility with the existing JSON
-    output and downstream tooling.
+    Returns the schema of ``run_cindex`` with a ``per_horizon`` list for each
+    disease; the top-level fields are those of the longest horizon.
     """
     risks, used, unfinished_frac = score_rollout_risks(
         model, cohort,
@@ -425,39 +358,29 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--tiny", action="store_true", help="Use runs-tiny/ instead of runs/.")
     args = parser.parse_args(argv)
 
-    setup = ProgressLogger("eval_rollout", total_units=6)
-    setup.start_unit("configure runtime", "select accelerator + precision")
+    setup = ProgressLogger("eval_rollout")
     runtime = configure_torch_runtime()
     device = runtime.device
     autocast_dtype = torch.bfloat16 if runtime.bf16 else torch.float16 if runtime.fp16 else None
-    setup.finish_unit("configure runtime", f"device={accelerator_label(runtime)}")
+    setup.log("configure runtime", f"device={accelerator_label(runtime)}")
 
     runs_dir = Path.home() / "genterp" / ("runs-tiny" if args.tiny else "runs")
     etl_dir = Path.home() / "genterp" / "etl"
-    setup.start_unit("locate final model", f"runs_dir={runs_dir}")
     final = final_model_path(runs_dir)
     if final is None:
         raise SystemExit(f"no final model under {runs_dir}; run genterp.train first")
-    setup.finish_unit("locate final model", f"path={final}")
 
-    setup.start_unit("load frozen model", f"path={final}")
     model = GenterpForCausalLM.from_pretrained(final).to(device).eval()
     ancestor_source = ensure_loaded_ancestors(model, etl_dir)
     for p in model.parameters():
         p.requires_grad_(False)
-    setup.finish_unit(
+    setup.log(
         "load frozen model",
-        f"params={sum(p.numel() for p in model.parameters()):,} ancestors={ancestor_source}",
+        f"path={final} params={sum(p.numel() for p in model.parameters()):,} ancestors={ancestor_source}",
     )
 
-    setup.start_unit("load vocab", f"vocab={etl_dir / 'vocab.json'}")
     vocab = AtomVocab(dict(json.loads((etl_dir / "vocab.json").read_text())))
-    setup.finish_unit("load vocab", f"atoms={len(vocab):,}")
 
-    setup.start_unit(
-        "build cindex cohort",
-        f"OHDSI domain==Condition + top-{DEFAULT_SWEEP_TOP_N} by cohort coverage",
-    )
     sweep_phenotypes = build_cohort_condition_phenotypes(etl_dir, top_n=DEFAULT_SWEEP_TOP_N)
     if not sweep_phenotypes:
         raise SystemExit(
@@ -465,24 +388,21 @@ def main(argv: list[str] | None = None) -> None:
             "missing from ETL cache. Re-run scripts/aou_etl.py to build the "
             "OHDSI PhenotypeLibrary canonical disease list."
         )
-    cohort_mode = f"sweep (top-{DEFAULT_SWEEP_TOP_N})"
     cohort = prepare_cindex_cohort(
         etl_dir, vocab,
         pin_memory=runtime.dataloader_pin_memory,
         phenotypes=sweep_phenotypes,
     )
-    setup.finish_unit(
+    setup.log(
         "build cindex cohort",
-        f"mode={cohort_mode}  subjects={len(cohort.subjects):,}  "
-        f"diseases={len(cohort.disease_names)}",
+        f"subjects={len(cohort.subjects):,} diseases={len(cohort.disease_names)}",
     )
 
-    setup.start_unit(
+    setup.log(
         "score rollouts",
         f"n_chains={N_CHAINS}  max_steps={MAX_STEPS}  "
         f"subject_batch={SUBJECT_BATCH}  max_subjects={MAX_SUBJECTS or 'all'}",
     )
-    t0 = time.time()
     results = run_rollout_cindex(
         model, cohort,
         device=device, autocast_dtype=autocast_dtype,
@@ -491,7 +411,7 @@ def main(argv: list[str] | None = None) -> None:
         bootstrap_resamples=BOOTSTRAP_RESAMPLES,
         progress_every=max(1, (len(cohort.subjects) // SUBJECT_BATCH) // 40),
     )
-    setup.finish_unit("score rollouts", f"elapsed={time.time() - t0:.1f}s")
+    setup.log("rollouts scored")
 
     # Leaderboard sort: best-predicted first. NaN C-index (too few events for
     # a meaningful estimate) falls to the bottom.
@@ -519,12 +439,7 @@ def main(argv: list[str] | None = None) -> None:
 
     for name in ordered_names:
         m = results[name]
-        horizon_cells = []
-        per_horizon = m.get("per_horizon", []) or []
-        horizon_lookup = {float(h["horizon_years"]): h for h in per_horizon}  # type: ignore[index]
-        for y in HORIZON_YEARS:
-            cell = horizon_lookup.get(float(y), {})
-            horizon_cells.append(f"{_fmt_c(cell.get('c_index')):>{horizon_col_width}}")
+        horizon_cells = [f"{_fmt_c(h['c_index']):>{horizon_col_width}}" for h in m["per_horizon"]]
         truncated = name if len(name) <= display_width else name[: display_width - 1] + "…"
         print(
             f"  {truncated:<{display_width}}  {m['n_eligible']:>8,}  {m['events']:>6,}  "

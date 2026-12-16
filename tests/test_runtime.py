@@ -291,7 +291,7 @@ def test_mps_runtime_avoids_cuda_only_options(monkeypatch):
     assert not runtime.dataloader_pin_memory
 
 
-def test_configure_runtime_tolerates_missing_cuda_backend_hooks(monkeypatch):
+def test_configure_runtime_keeps_the_given_runtime(monkeypatch):
     calls = []
 
     runtime = TorchRuntime(
@@ -314,7 +314,6 @@ def test_configure_runtime_tolerates_missing_cuda_backend_hooks(monkeypatch):
         auto_find_batch_size=True,
     )
     monkeypatch.setattr(torch, "set_float32_matmul_precision", lambda value: calls.append(value))
-    monkeypatch.setattr(torch.backends.cuda, "enable_flash_sdp", lambda _: (_ for _ in ()).throw(RuntimeError("no flash")))
 
     configured = configure_torch_runtime(runtime)
 

@@ -8,8 +8,6 @@ from typing import Any
 
 import torch
 
-from genterp.progress import ProgressLogger
-
 GIB = 1024**3
 
 
@@ -46,11 +44,6 @@ def batch_size_for_cuda_memory(total_memory: int) -> int:
     if total_memory < 120 * GIB:
         return 16
     return 32
-
-
-def _mps_available() -> bool:
-    mps_backend = getattr(torch.backends, "mps", None)
-    return bool(mps_backend is not None and mps_backend.is_available())
 
 
 def _cuda_bf16_supported() -> bool:
@@ -155,27 +148,6 @@ def _cuda_fused_optimizer_supported(capability: tuple[int, int]) -> bool:
     return _cuda_fp16_supported(capability) and not _cuda_backend_is_rocm()
 
 
-def _set_attr_if_present(obj: object, attr: str, value: bool) -> bool:
-    if not hasattr(obj, attr):
-        return False
-    try:
-        setattr(obj, attr, value)
-    except RuntimeError:
-        return False
-    return True
-
-
-def _call_if_present(obj: object, name: str, *args: object) -> bool:
-    fn = getattr(obj, name, None)
-    if fn is None:
-        return False
-    try:
-        fn(*args)
-    except RuntimeError:
-        return False
-    return True
-
-
 def get_torch_runtime() -> TorchRuntime:
     if torch.cuda.is_available():
         device_count = torch.cuda.device_count()
@@ -221,32 +193,13 @@ def get_torch_runtime() -> TorchRuntime:
 
 
 def _non_cuda_runtime() -> TorchRuntime:
-    if _mps_available():
-        return TorchRuntime(
-            device=torch.device("mps"),
-            cuda_device_count=0,
-            cuda_name=None,
-            cuda_capability=None,
-            per_device_train_batch_size=2,
-            bf16=False,
-            fp16=False,
-            tf32=False,
-            torch_compile=False,
-            torch_compile_backend=None,
-            torch_compile_mode=None,
-            optim="adamw_torch",
-            use_data_parallel=False,
-            dataloader_num_workers=4,
-            dataloader_pin_memory=False,
-            dataloader_prefetch_factor=2,
-            auto_find_batch_size=False,
-        )
+    mps = torch.backends.mps.is_available()
     return TorchRuntime(
-        device=torch.device("cpu"),
+        device=torch.device("mps" if mps else "cpu"),
         cuda_device_count=0,
         cuda_name=None,
         cuda_capability=None,
-        per_device_train_batch_size=1,
+        per_device_train_batch_size=2 if mps else 1,
         bf16=False,
         fp16=False,
         tf32=False,
@@ -255,7 +208,7 @@ def _non_cuda_runtime() -> TorchRuntime:
         torch_compile_mode=None,
         optim="adamw_torch",
         use_data_parallel=False,
-        dataloader_num_workers=2,
+        dataloader_num_workers=4 if mps else 2,
         dataloader_pin_memory=False,
         dataloader_prefetch_factor=2,
         auto_find_batch_size=False,
@@ -263,38 +216,11 @@ def _non_cuda_runtime() -> TorchRuntime:
 
 
 def configure_torch_runtime(runtime: TorchRuntime | None = None) -> TorchRuntime:
-    logger = ProgressLogger("torch_runtime", total_units=5)
-    logger.start_unit("select torch runtime", "using provided runtime or probing local accelerator")
     runtime = runtime or get_torch_runtime()
-    logger.finish_unit("select torch runtime", f"device={runtime.device} cuda_gpus={runtime.cuda_device_count}")
-
-    logger.start_unit("set float32 matmul precision", "precision=high")
     torch.set_float32_matmul_precision("high")
-    logger.finish_unit("set float32 matmul precision", "precision=high")
-
-    logger.start_unit("configure TF32 flags", f"enabled={runtime.tf32}")
-    cuda_backend = getattr(torch.backends, "cuda", None)
-    cudnn_backend = getattr(torch.backends, "cudnn", None)
-    matmul_backend = getattr(cuda_backend, "matmul", None) if cuda_backend is not None else None
-    matmul_set = _set_attr_if_present(matmul_backend, "allow_tf32", runtime.tf32) if matmul_backend is not None else False
-    cudnn_set = _set_attr_if_present(cudnn_backend, "allow_tf32", runtime.tf32) if cudnn_backend is not None else False
-    logger.finish_unit("configure TF32 flags", f"enabled={runtime.tf32} matmul={matmul_set} cudnn={cudnn_set}")
-
-    logger.start_unit("configure cuDNN benchmark", f"enabled={runtime.device.type == 'cuda'}")
-    benchmark_set = _set_attr_if_present(cudnn_backend, "benchmark", runtime.device.type == "cuda") if cudnn_backend is not None else False
-    logger.finish_unit("configure cuDNN benchmark", f"enabled={runtime.device.type == 'cuda'} set={benchmark_set}")
-
-    logger.start_unit("configure CUDA scaled-dot-product attention kernels", f"device_type={runtime.device.type}")
-    if runtime.device.type == "cuda" and cuda_backend is not None:
-        flash = _call_if_present(cuda_backend, "enable_flash_sdp", True)
-        mem_efficient = _call_if_present(cuda_backend, "enable_mem_efficient_sdp", True)
-        math = _call_if_present(cuda_backend, "enable_math_sdp", True)
-        logger.finish_unit(
-            "configure CUDA scaled-dot-product attention kernels",
-            f"flash={flash} mem_efficient={mem_efficient} math={math}",
-        )
-    else:
-        logger.finish_unit("configure CUDA scaled-dot-product attention kernels", "skipped for non-CUDA runtime")
+    torch.backends.cuda.matmul.allow_tf32 = runtime.tf32
+    torch.backends.cudnn.allow_tf32 = runtime.tf32
+    torch.backends.cudnn.benchmark = runtime.device.type == "cuda"
     return runtime
 
 
@@ -313,17 +239,10 @@ def accelerator_label(runtime: TorchRuntime) -> str:
     )
 
 
-def move_batch_to_device(batch: dict[str, object], device: torch.device) -> dict[str, object]:
-    logger = ProgressLogger("device_transfer", total_units=len(batch))
+def move_batch_to_device(batch: dict[str, Any], device: torch.device) -> dict[str, Any]:
+    """Move a batch's tensors, except ``length``, which attention reads on the host."""
     non_blocking = device.type == "cuda"
-    moved: dict[str, object] = {}
-    for key, value in batch.items():
-        if isinstance(value, torch.Tensor):
-            logger.start_unit("move tensor to device", f"key={key} shape={tuple(value.shape)} device={device}")
-            moved[key] = value.to(device, non_blocking=non_blocking)
-            logger.finish_unit("move tensor to device", f"key={key} device={device}")
-        else:
-            logger.start_unit("leave non-tensor batch field on host", f"key={key} type={type(value).__name__}")
-            moved[key] = value
-            logger.finish_unit("leave non-tensor batch field on host", f"key={key}")
-    return moved
+    return {
+        key: value.to(device, non_blocking=non_blocking) if isinstance(value, torch.Tensor) and key != "length" else value
+        for key, value in batch.items()
+    }

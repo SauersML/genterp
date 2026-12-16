@@ -5,11 +5,11 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import shutil
 import uuid
 from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass
 from functools import partial
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +19,7 @@ from transformers.trainer_pt_utils import LengthGroupedSampler
 
 from genterp.data import CohortDataset, EventStore, collate
 from genterp.progress import ProgressLogger, count_parameters
-from genterp.runtime import GIB, TorchRuntime, accelerator_label, configure_torch_runtime
+from genterp.runtime import GIB, TorchRuntime, accelerator_label, configure_torch_runtime, move_batch_to_device
 from genterp.train import (
     GenterpForCausalLM,
     atomic_write_json,
@@ -55,28 +55,11 @@ class CLTTrainingConfig:
     seed: int = 0
 
     def __post_init__(self) -> None:
-        if self.steps <= 0:
-            raise ValueError("steps must be > 0")
-        if self.learning_rate <= 0:
-            raise ValueError("learning_rate must be > 0")
         if self.weight_decay < 0:
             raise ValueError("weight_decay must be >= 0")
-        if self.grad_clip_norm <= 0:
-            raise ValueError("grad_clip_norm must be > 0")
-        if self.activation_batch_tokens <= 0:
-            raise ValueError("activation_batch_tokens must be > 0")
-        if self.subject_batch_size <= 0:
-            raise ValueError("subject_batch_size must be > 0")
-        if self.eval_every <= 0:
-            raise ValueError("eval_every must be > 0")
-        if self.save_every <= 0:
-            raise ValueError("save_every must be > 0")
-        if self.log_every <= 0:
-            raise ValueError("log_every must be > 0")
-        if self.eval_batches <= 0:
-            raise ValueError("eval_batches must be > 0")
-        if self.max_events <= 0:
-            raise ValueError("max_events must be > 0")
+        for name, value in asdict(self).items():
+            if name not in ("weight_decay", "seed") and value <= 0:
+                raise ValueError(f"{name} must be > 0")
 
 
 def _autocast_dtype(runtime: TorchRuntime) -> torch.dtype | None:
@@ -90,20 +73,6 @@ def _autocast_dtype(runtime: TorchRuntime) -> torch.dtype | None:
 def _autocast_context(runtime: TorchRuntime) -> torch.autocast:
     dtype = _autocast_dtype(runtime)
     return torch.autocast(device_type=runtime.device.type, dtype=dtype, enabled=dtype is not None)
-
-
-def _move_batch_to_device(batch: dict[str, Any], device: torch.device) -> dict[str, Any]:
-    non_blocking = device.type == "cuda"
-    return {
-        key: (
-            value
-            if key == "length" and isinstance(value, torch.Tensor)
-            else value.to(device, non_blocking=non_blocking)
-            if isinstance(value, torch.Tensor)
-            else value
-        )
-        for key, value in batch.items()
-    }
 
 
 def iter_activation_chunks(
@@ -177,10 +146,8 @@ def _clt_optimizer_param_groups(
     ]
 
 
-def _grad_scaler(runtime: TorchRuntime) -> torch.amp.GradScaler | None:
-    if runtime.device.type == "cuda" and runtime.fp16:
-        return torch.amp.GradScaler("cuda")
-    return None
+def _grad_scaler(runtime: TorchRuntime) -> torch.amp.GradScaler:
+    return torch.amp.GradScaler("cuda", enabled=runtime.device.type == "cuda" and runtime.fp16)
 
 
 @torch.no_grad()
@@ -195,16 +162,11 @@ def evaluate_clt(
 ) -> dict[str, float]:
     clt_was_training = clt.training
     clt.eval()
-    total_loss = 0.0
-    total_recon = 0.0
-    total_sparsity = 0.0
-    total_active = 0.0
-    total_chunks = 0
+    totals = dict.fromkeys(("loss", "recon", "sparsity", "n_active"), 0.0)
+    chunks = 0
     try:
-        for batch_index, batch in enumerate(dataloader):
-            if batch_index >= max_batches:
-                break
-            batch = _move_batch_to_device(batch, runtime.device)
+        for batch in islice(dataloader, max_batches):
+            batch = move_batch_to_device(batch, runtime.device)
             with _autocast_context(runtime):
                 pre_mlp, mlp_out = harvest_transcoder_acts(base_model, batch)
                 for pre_chunk, target_chunk in iter_activation_chunks(
@@ -214,22 +176,14 @@ def evaluate_clt(
                     shuffle=False,
                 ):
                     metrics = clt.loss(pre_chunk, target_chunk)
-                    total_loss += float(metrics["loss"].detach().float().item())
-                    total_recon += float(metrics["recon"].detach().float().item())
-                    total_sparsity += float(metrics["sparsity"].detach().float().item())
-                    total_active += float(metrics["n_active"].detach().float().item())
-                    total_chunks += 1
+                    for key in totals:
+                        totals[key] += float(metrics[key])
+                    chunks += 1
     finally:
         clt.train(clt_was_training)
-    if total_chunks == 0:
+    if chunks == 0:
         raise ValueError("evaluation produced no activation chunks")
-    return {
-        "loss": total_loss / total_chunks,
-        "recon": total_recon / total_chunks,
-        "sparsity": total_sparsity / total_chunks,
-        "n_active": total_active / total_chunks,
-        "chunks": float(total_chunks),
-    }
+    return {**{key: total / chunks for key, total in totals.items()}, "chunks": float(chunks)}
 
 
 def save_clt_artifact(
@@ -242,27 +196,12 @@ def save_clt_artifact(
     metrics: dict[str, float] | None,
     final: bool,
 ) -> Path:
-    logger = ProgressLogger("clt_save", total_units=5)
     output_dir = Path(output_dir)
-    name = f"{'final' if final else 'checkpoint'}-{step}-{uuid.uuid4().hex[:12]}"
-    tmp_dir = output_dir / f".{name}.tmp"
-    artifact_dir = output_dir / name
-
-    logger.start_unit("prepare CLT artifact directory", f"tmp_dir={tmp_dir} artifact_dir={artifact_dir}")
-    if tmp_dir.exists():
-        shutil.rmtree(tmp_dir)
+    artifact_dir = output_dir / f"{'final' if final else 'checkpoint'}-{step}-{uuid.uuid4().hex[:12]}"
+    tmp_dir = output_dir / f".{artifact_dir.name}.tmp"
     tmp_dir.mkdir(parents=True)
-    logger.finish_unit("prepare CLT artifact directory", f"artifact_dir={artifact_dir}")
-
-    logger.start_unit("write CLT config", f"file={tmp_dir / CLT_CONFIG_FILE}")
     atomic_write_json(tmp_dir / CLT_CONFIG_FILE, asdict(clt.cfg))
-    logger.finish_unit("write CLT config", f"features={clt.cfg.n_features:,} layers={clt.cfg.n_layers}")
-
-    logger.start_unit("write CLT weights", f"file={tmp_dir / CLT_STATE_FILE}")
     torch.save(clt.state_dict(), tmp_dir / CLT_STATE_FILE)
-    logger.finish_unit("write CLT weights", f"params={count_parameters(clt):,}")
-
-    logger.start_unit("write CLT training state", f"file={tmp_dir / CLT_TRAINING_STATE_FILE}")
     state = {
         "step": step,
         "training_config": asdict(training_cfg),
@@ -274,13 +213,9 @@ def save_clt_artifact(
         "metrics": metrics or {},
     }
     atomic_write_json(tmp_dir / CLT_TRAINING_STATE_FILE, state)
-    logger.finish_unit("write CLT training state", f"step={step:,}")
-
-    logger.start_unit("publish CLT artifact", f"from={tmp_dir} to={artifact_dir}")
     tmp_dir.replace(artifact_dir)
     if final:
         atomic_write_json(output_dir / CLT_FINAL_POINTER_FILE, {"path": artifact_dir.name})
-    logger.finish_unit("publish CLT artifact", f"path={artifact_dir}")
     return artifact_dir
 
 
@@ -294,13 +229,7 @@ def load_clt_artifact(path: str | Path, *, map_location: torch.device | str = "c
 
 
 def _clt_artifact_step(path: Path) -> int:
-    match = CLT_ARTIFACT_RE.match(path.name)
-    if match is not None:
-        return int(match.group(1))
-    state_file = path / CLT_TRAINING_STATE_FILE
-    if state_file.is_file():
-        return int(json.loads(state_file.read_text()).get("step", 0))
-    return 0
+    return int(CLT_ARTIFACT_RE.match(path.name).group(1))
 
 
 def _valid_clt_artifacts(output_dir: Path) -> list[Path]:
@@ -366,7 +295,7 @@ def train_clt(
     if start_step < 0:
         raise ValueError("start_step must be >= 0")
     target_step = start_step + training_cfg.steps
-    logger = ProgressLogger("clt_train", total_units=target_step)
+    logger = ProgressLogger("clt_train")
     torch.manual_seed(training_cfg.seed)
 
     base = unwrap_genterp_model(base_model)
@@ -383,111 +312,63 @@ def train_clt(
     generator = torch.Generator()
     generator.manual_seed(training_cfg.seed)
 
-    last_metrics: dict[str, float] = {}
-    step = start_step
-    metrics_output_dir = Path(output_dir) if output_dir is not None else None
-    while step < target_step:
-        had_batch = False
-        for batch in train_dataloader:
-            had_batch = True
-            batch = _move_batch_to_device(batch, runtime.device)
-            with _autocast_context(runtime):
-                pre_mlp, mlp_out = harvest_transcoder_acts(base, batch)
-
-            for pre_chunk, target_chunk in iter_activation_chunks(
-                pre_mlp,
-                mlp_out,
-                chunk_tokens=training_cfg.activation_batch_tokens,
-                shuffle=True,
-                generator=generator,
-            ):
-                step += 1
-                opt.zero_grad(set_to_none=True)
+    def activation_chunks() -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+        while True:
+            had_batch = False
+            for batch in train_dataloader:
+                had_batch = True
+                batch = move_batch_to_device(batch, runtime.device)
                 with _autocast_context(runtime):
-                    metrics = clt.loss(pre_chunk, target_chunk)
-                if scaler is None:
-                    metrics["loss"].backward()
-                else:
-                    scaler.scale(metrics["loss"]).backward()
-                    scaler.unscale_(opt)
-                grad_norm = torch.nn.utils.clip_grad_norm_(clt.parameters(), training_cfg.grad_clip_norm)
-                if scaler is None:
-                    opt.step()
-                else:
-                    scaler.step(opt)
-                    scaler.update()
+                    pre_mlp, mlp_out = harvest_transcoder_acts(base, batch)
+                yield from iter_activation_chunks(
+                    pre_mlp,
+                    mlp_out,
+                    chunk_tokens=training_cfg.activation_batch_tokens,
+                    shuffle=True,
+                    generator=generator,
+                )
+            if not had_batch:
+                raise ValueError("training dataloader produced no batches")
 
-                last_metrics = {
-                    "loss": float(metrics["loss"].detach().float().item()),
-                    "recon": float(metrics["recon"].detach().float().item()),
-                    "sparsity": float(metrics["sparsity"].detach().float().item()),
-                    "n_active": float(metrics["n_active"].detach().float().item()),
-                    "grad_norm": float(grad_norm.detach().float().item()),
-                }
-                _write_clt_metrics_row(metrics_output_dir, {"kind": "train", "step": step, **last_metrics})
-                logger.set_progress(step, target_step)
-                if step == start_step + 1 or step % training_cfg.log_every == 0 or step == target_step:
-                    logger.log(
-                        "CLT optimizer step",
-                        " ".join(
-                            [
-                                f"loss={last_metrics['loss']:.5g}",
-                                f"recon={last_metrics['recon']:.5g}",
-                                f"sparsity={last_metrics['sparsity']:.5g}",
-                                f"n_active={last_metrics['n_active']:.2f}",
-                                f"grad_norm={last_metrics['grad_norm']:.3g}",
-                            ]
-                        ),
-                    )
+    last_metrics: dict[str, float] = {}
+    metrics_output_dir = Path(output_dir) if output_dir is not None else None
+    save = partial(save_clt_artifact, clt, output_dir, training_cfg=training_cfg, runtime=runtime)
+    steps = islice(activation_chunks(), training_cfg.steps)
+    for step, (pre_chunk, target_chunk) in enumerate(steps, start=start_step + 1):
+        opt.zero_grad(set_to_none=True)
+        with _autocast_context(runtime):
+            metrics = clt.loss(pre_chunk, target_chunk)
+        scaler.scale(metrics["loss"]).backward()
+        scaler.unscale_(opt)
+        grad_norm = torch.nn.utils.clip_grad_norm_(clt.parameters(), training_cfg.grad_clip_norm)
+        scaler.step(opt)
+        scaler.update()
 
-                if eval_dataloader is not None and step % training_cfg.eval_every == 0:
-                    eval_metrics = evaluate_clt(
-                        base,
-                        clt,
-                        eval_dataloader,
-                        runtime=runtime,
-                        activation_batch_tokens=training_cfg.activation_batch_tokens,
-                        max_batches=training_cfg.eval_batches,
-                    )
-                    last_metrics.update({f"eval_{key}": value for key, value in eval_metrics.items()})
-                    _write_clt_metrics_row(
-                        metrics_output_dir,
-                        {"kind": "eval", "step": step, **{f"eval_{key}": value for key, value in eval_metrics.items()}},
-                    )
-                    logger.log(
-                        "CLT evaluation",
-                        f"eval_loss={eval_metrics['loss']:.5g} eval_recon={eval_metrics['recon']:.5g} "
-                        f"eval_n_active={eval_metrics['n_active']:.2f} chunks={int(eval_metrics['chunks'])}",
-                    )
+        last_metrics = {key: float(metrics[key].detach()) for key in ("loss", "recon", "sparsity", "n_active")}
+        last_metrics["grad_norm"] = float(grad_norm)
+        _write_clt_metrics_row(metrics_output_dir, {"kind": "train", "step": step, **last_metrics})
+        if step == start_step + 1 or step % training_cfg.log_every == 0 or step == target_step:
+            logger.log(f"step {step:,}/{target_step:,}", " ".join(f"{k}={v:.5g}" for k, v in last_metrics.items()))
 
-                if output_dir is not None and step % training_cfg.save_every == 0:
-                    save_clt_artifact(
-                        clt,
-                        output_dir,
-                        step=step,
-                        training_cfg=training_cfg,
-                        runtime=runtime,
-                        metrics=last_metrics,
-                        final=False,
-                    )
+        if eval_dataloader is not None and step % training_cfg.eval_every == 0:
+            eval_metrics = evaluate_clt(
+                base,
+                clt,
+                eval_dataloader,
+                runtime=runtime,
+                activation_batch_tokens=training_cfg.activation_batch_tokens,
+                max_batches=training_cfg.eval_batches,
+            )
+            eval_metrics = {f"eval_{key}": value for key, value in eval_metrics.items()}
+            last_metrics.update(eval_metrics)
+            _write_clt_metrics_row(metrics_output_dir, {"kind": "eval", "step": step, **eval_metrics})
+            logger.log("evaluation", " ".join(f"{k}={v:.5g}" for k, v in eval_metrics.items()))
 
-                if step >= target_step:
-                    break
-            if step >= target_step:
-                break
-        if not had_batch:
-            raise ValueError("training dataloader produced no batches")
+        if output_dir is not None and step % training_cfg.save_every == 0:
+            save(step=step, metrics=last_metrics, final=False)
+
     if output_dir is not None:
-        artifact = save_clt_artifact(
-            clt,
-            output_dir,
-            step=step,
-            training_cfg=training_cfg,
-            runtime=runtime,
-            metrics=last_metrics,
-            final=True,
-        )
-        last_metrics["artifact_dir"] = str(artifact)
+        last_metrics["artifact_dir"] = str(save(step=target_step, metrics=last_metrics, final=True))
     return last_metrics
 
 
@@ -533,17 +414,15 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> None:
     args = _parse_args(argv)
 
-    setup = ProgressLogger("clt_setup", total_units=9)
+    setup = ProgressLogger("clt_setup")
 
-    setup.start_unit("configure torch runtime", "selecting accelerator and precision")
     runtime = configure_torch_runtime()
-    setup.finish_unit("configure torch runtime", f"accelerator={accelerator_label(runtime)}")
+    setup.log("configure torch runtime", f"accelerator={accelerator_label(runtime)}")
 
     data_dir = Path.home() / "genterp" / "etl"
     runs_dir = Path.home() / "genterp" / ("runs-tiny" if args.tiny else "runs")
     output_dir = runs_dir / "clt"
 
-    setup.start_unit("resolve Genterp checkpoint", f"runs_dir={runs_dir}")
     resolved = final_model_path(runs_dir)
     if resolved is None:
         raise FileNotFoundError(
@@ -551,22 +430,19 @@ def main(argv: list[str] | None = None) -> None:
             f"{' --tiny' if args.tiny else ''}` first"
         )
     model_dir = Path(resolved)
-    setup.finish_unit("resolve Genterp checkpoint", f"model_dir={model_dir}")
 
-    setup.start_unit("load frozen Genterp model", f"path={model_dir}")
     model = GenterpForCausalLM.from_pretrained(model_dir).to(runtime.device)
     ancestor_source = ensure_loaded_ancestors(model, data_dir)
     model.eval()
     for param in model.parameters():
         param.requires_grad_(False)
     base = unwrap_genterp_model(model)
-    setup.finish_unit(
+    setup.log(
         "load frozen Genterp model",
-        f"layers={base.cfg.n_layers} dim={base.cfg.dim} params={count_parameters(model):,} "
+        f"path={model_dir} layers={base.cfg.n_layers} dim={base.cfg.dim} params={count_parameters(model):,} "
         f"ancestors={ancestor_source}",
     )
 
-    setup.start_unit("build CLT datasets", f"data_dir={data_dir}")
     event_store = EventStore.from_parquet(data_dir / "events.parquet")
     train_dataset = CohortDataset(
         data_dir,
@@ -579,7 +455,7 @@ def main(argv: list[str] | None = None) -> None:
         event_drop_prob=0.02,
     )
     eval_dataset = CohortDataset(data_dir, split="validation", events=event_store, window_policy="last")
-    setup.finish_unit("build CLT datasets", f"train={len(train_dataset):,} eval={len(eval_dataset):,}")
+    setup.log("build CLT datasets", f"train={len(train_dataset):,} eval={len(eval_dataset):,}")
 
     subject_batch_size = runtime.per_device_train_batch_size
     activation_batch_tokens = _default_activation_batch_tokens(runtime)
@@ -589,10 +465,8 @@ def main(argv: list[str] | None = None) -> None:
         subject_batch_size=subject_batch_size,
     )
 
-    setup.start_unit("build CLT dataloaders", f"subject_batch_size={subject_batch_size}")
     train_loader = build_clt_dataloader(train_dataset, batch_size=subject_batch_size, runtime=runtime, training=True)
     eval_loader = build_clt_dataloader(eval_dataset, batch_size=subject_batch_size, runtime=runtime, training=False)
-    setup.finish_unit("build CLT dataloaders", f"workers={runtime.dataloader_num_workers}")
 
     n_features = 256 if args.tiny else 8192
     off_diagonal_rank = 4 if args.tiny else 32
@@ -603,22 +477,14 @@ def main(argv: list[str] | None = None) -> None:
         off_diagonal_rank=off_diagonal_rank,
     )
 
-    setup.start_unit("prepare CLT output directory", f"path={output_dir}")
     output_dir.mkdir(parents=True, exist_ok=True)
-    setup.finish_unit("prepare CLT output directory", f"path={output_dir}")
 
-    setup.start_unit("initialize CLT", f"features={n_features:,} off_diagonal_rank={off_diagonal_rank}")
     clt = CrossLayerTranscoder(clt_cfg).to(runtime.device)
     warm_start_artifact = warm_start_clt_from_latest(clt, output_dir, runtime=runtime)
     start_step = _clt_artifact_step(warm_start_artifact) if warm_start_artifact is not None else 0
     warm_start_detail = f" warm_start={warm_start_artifact.name} start_step={start_step:,}" if warm_start_artifact else ""
-    setup.finish_unit("initialize CLT", f"params={count_parameters(clt):,}{warm_start_detail}")
+    setup.log("initialize CLT", f"params={count_parameters(clt):,}{warm_start_detail}")
 
-    setup.start_unit(
-        "train CLT",
-        f"new_steps={training_cfg.steps:,} start_step={start_step:,} target_step={start_step + training_cfg.steps:,} "
-        f"activation_batch_tokens={training_cfg.activation_batch_tokens:,}",
-    )
     metrics = train_clt(
         model,
         clt,
@@ -629,7 +495,7 @@ def main(argv: list[str] | None = None) -> None:
         output_dir=output_dir,
         start_step=start_step,
     )
-    setup.finish_unit(
+    setup.log(
         "train CLT",
         f"loss={metrics.get('loss', float('nan')):.5g} recon={metrics.get('recon', float('nan')):.5g} "
         f"artifact={metrics.get('artifact_dir')}",

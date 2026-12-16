@@ -5,18 +5,13 @@ from __future__ import annotations
 import torch
 
 
-def make_batch(B: int = 4, M: int = 4, T: int = 16, n_atoms: int = 256, seed: int = 0) -> dict:
+def make_batch(B: int = 2, M: int = 4, T: int = 12, n_atoms: int = 128, seed: int = 0) -> dict:
     g = torch.Generator().manual_seed(seed)
-    s_atoms, e_atoms = [], []
-    for _ in range(B):
-        s_row = []
-        for _ in range(M):
-            s_row.append(int(torch.randint(1, n_atoms, (1,), generator=g).item()))
-        s_atoms.append(s_row)
-        e_row = []
-        for _ in range(T):
-            e_row.append(int(torch.randint(1, n_atoms, (1,), generator=g).item()))
-        e_atoms.append(e_row)
+
+    def draw(n: int) -> list[int]:
+        return [int(torch.randint(1, n_atoms, (1,), generator=g).item()) for _ in range(n)]
+
+    s_atoms, e_atoms = zip(*[(draw(M), draw(T)) for _ in range(B)], strict=True)
     ages = torch.linspace(20 * 365.25, 70 * 365.25, T).unsqueeze(0).expand(B, T).contiguous()
     event_atoms = torch.tensor(e_atoms, dtype=torch.long)
     censor_age = ages[:, -1] + 30.0

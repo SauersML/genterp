@@ -41,17 +41,11 @@ from genterp.progress import ProgressLogger, install_crash_diagnostics
 from genterp.vocab import build_atom_registry, collapse_targets, materialize_atom_indices, validate_atom_registry
 
 
-_PROC = psutil.Process()
-
-
-def _mem_str() -> str:
-    return f"RSS={_PROC.memory_info().rss / 1e9:.2f}GB"
-
-_WORK = ProgressLogger("aou_etl", total_units=12)
+_WORK = ProgressLogger("aou_etl")
 
 
 def _log(msg: str) -> None:
-    _WORK.log(f"{msg} [{_mem_str()}]")
+    _WORK.log(f"{msg} [RSS={psutil.Process().memory_info().rss / 1e9:.2f}GB]")
 
 
 _BQ_JOB_CACHE_DIR: Path | None = None
@@ -541,10 +535,7 @@ def _arrow_to_polars(arrow_table, label: str) -> pl.DataFrame:
 def _sweep_stale_tmp(cache_dir: Path) -> None:
     """Delete ``*.tmp`` artifacts from previously crashed runs.
 
-    The atomic-write pattern is ``write_path.with_suffix(.tmp)`` then ``rename``.
-    If a process dies between the two, the .tmp survives — wasting disk and
-    confusing the cache banner ("HIT events-…parquet.tmp 1.30GB"). At startup,
-    no .tmp file is ever load-bearing, so they're always safe to remove.
+    Files are written under that name first and then renamed, so none is needed.
     """
     if not cache_dir.exists():
         return
@@ -1895,7 +1886,6 @@ def main(argv: list[str] | None = None) -> None:
     TINY = args.tiny
 
     install_crash_diagnostics()
-    _WORK.start_unit("validate AoU CDR configuration", "reading WORKSPACE_CDR and preparing output paths")
     cdr = os.environ.get("WORKSPACE_CDR")
     if not cdr:
         raise SystemExit(
@@ -1911,7 +1901,6 @@ def main(argv: list[str] | None = None) -> None:
     if TINY:
         _log(f"--tiny active: sampling 1/{TINY_PERSON_MOD} of person_ids end-to-end")
     _sweep_stale_tmp(cache_dir)
-    _WORK.finish_unit("validate AoU CDR configuration", f"out_dir={out_dir} cache_dir={cache_dir}")
     client_instance: bigquery.Client | None = None
 
     def client() -> bigquery.Client:
@@ -1923,32 +1912,18 @@ def main(argv: list[str] | None = None) -> None:
 
     all_events_path = cache_dir / "all_events.parquet"
 
-    _WORK.start_unit(
-        "pull all events (combined, unsorted)",
-        "single query: UNION ALL non-drug/drug/measurement; no ORDER BY so BQ Storage API parallel streams kick in",
-    )
+    _log("pulling all events")
     _stream_query_to_parquet(client(), _all_events_sql(cdr), "all_events", all_events_path)
-    _WORK.finish_unit("pull all events (combined, unsorted)", f"path={all_events_path.name}")
 
     source_key = _path_fingerprint(all_events_path)
-    _WORK.start_unit(
-        "count distinct subjects per source concept",
-        "COUNT(DISTINCT person_id) GROUP BY cid at BigQuery — local polars n_unique on 1B rows OOM'd",
-    )
+    _log("counting subjects per source concept")
     own_by_cid = _cached_own_counts(client(), cdr, cache_dir, source_key)
     # Synthetic codes built from (question_concept, value_as_string) — no cid,
     # so they need their own subject count and live alongside own_by_cid in the
     # code-string keyed view used by collapse_vocabulary below.
     string_value_counts = _cached_string_value_counts(client(), cdr, cache_dir, source_key)
-    _WORK.finish_unit(
-        "count distinct subjects per source concept",
-        f"unique concept_ids={len(own_by_cid):,} string_value_codes={len(string_value_counts):,}",
-    )
+    _log(f"subject counts ready: concept_ids={len(own_by_cid):,} string_value_codes={len(string_value_counts):,}")
 
-    _WORK.start_unit(
-        "collapse vocabulary",
-        f"threshold={THRESHOLD:,}; resolving targets then applying append-only atom registry",
-    )
     target_cache = cache_dir / f"collapsed_targets-{source_key}.json"
     if target_cache.exists():
         _log(f"target cache hit: {target_cache.name}; loading collapsed code-to-canonical-atom targets")
@@ -2019,7 +1994,6 @@ def main(argv: list[str] | None = None) -> None:
     )
     _write_json(registry_path, atom_registry)
     _write_json(out_dir / "vocab.json", atom_idx)
-    _WORK.finish_unit("collapse vocabulary", f"atoms={len(set(atom_idx.values())):,} covered_codes={len(atom_idx):,}")
 
     # Refresh concept_codes metadata if it's still in the legacy 2-tuple
     # format. The eval-side OHDSI Condition sweep needs ``domain_id`` per
@@ -2028,10 +2002,6 @@ def main(argv: list[str] | None = None) -> None:
     # runs, so on long-running workspaces the metadata can lag the code
     # schema. Force a check here that only hits BQ for cids missing
     # metadata (no-op if everything is already 5-tuple).
-    _WORK.start_unit(
-        "refresh concept_codes metadata (legacy → 5-tuple)",
-        "ensures eval-side OHDSI sweep can filter by concept.domain_id",
-    )
     concept_codes_path = cache_dir / "concept_codes.json"
     if concept_codes_path.exists():
         existing = json.loads(concept_codes_path.read_text())
@@ -2039,26 +2009,11 @@ def main(argv: list[str] | None = None) -> None:
         # Triggers a BQ refetch for any cid whose cached entry lacks domain.
         meta_after = _cached_concept_codes(client, cdr, existing_cids, cache_dir)
         with_domain = sum(1 for m in meta_after.values() if m.get("domain"))
-        _WORK.finish_unit(
-            "refresh concept_codes metadata (legacy → 5-tuple)",
-            f"cids_total={len(meta_after):,} with_domain={with_domain:,}",
-        )
-    else:
-        _WORK.finish_unit(
-            "refresh concept_codes metadata (legacy → 5-tuple)",
-            "skipped — no concept_codes.json on disk yet",
-        )
+        _log(f"concept_codes metadata: cids_total={len(meta_after):,} with_domain={with_domain:,}")
 
-    _WORK.start_unit(
-        "build OHDSI canonical disease phenotype list",
-        "OHDSI PhenotypeLibrary Reference cohorts → ConditionOccurrence primary "
-        "→ single-include/zero-exclude → descend from SNOMED 'Disease (disorder)'",
-    )
+    _log("building the OHDSI disease phenotype list")
     ohdsi_diseases = _cached_ohdsi_disease_phenotypes(client, cdr, cache_dir)
-    _WORK.finish_unit(
-        "build OHDSI canonical disease phenotype list",
-        f"phenotypes={len(ohdsi_diseases):,}",
-    )
+    _log(f"OHDSI disease phenotypes: {len(ohdsi_diseases):,}")
 
     _WORK.start_unit(
         "compute per-atom value stats",
@@ -2093,25 +2048,16 @@ def main(argv: list[str] | None = None) -> None:
             f"value_stats.json already published with {len(stats):,} entries at {published_stats}; "
             f"preserving for warm-start (delete to force recompute)"
         )
-        _WORK.finish_unit(
-            "compute per-atom value stats",
-            f"preserved existing magnitude-bearing atoms={len(stats):,} vocab_key={vocab_key}",
-        )
     else:
         stats = _cached_value_stats(all_events_path, atom_idx, cache_dir, source_key, vocab_key)
         _write_json(published_stats, stats)
-        _WORK.finish_unit("compute per-atom value stats", f"magnitude-bearing atoms={len(stats):,} vocab_key={vocab_key}")
+        _log(f"value stats: magnitude-bearing atoms={len(stats):,} vocab_key={vocab_key}")
 
-    _WORK.start_unit(
-        "filter and sort final events",
-        "DuckDB: JOIN atom_map for code→atom encode + ORDER BY (subject_id, time_seconds) with on-disk external sort",
-    )
     final_events_path = cache_dir / f"events-{source_key}-{vocab_key}-atom-v1.parquet"
     _build_final_events_with_duckdb(all_events_path, atom_idx, final_events_path, cache_dir)
     _publish(final_events_path, out_dir / "events.parquet")
     final_events_lf = pl.scan_parquet(str(final_events_path))
     final_rows = final_events_lf.select(pl.len()).collect(engine="streaming").item()
-    _WORK.finish_unit("filter and sort final events", f"rows={final_rows:,}")
 
     _WORK.start_unit("pull person demographics", "sex and birth timestamp from OMOP person")
     persons = _cache_parquet(
@@ -2129,12 +2075,7 @@ def main(argv: list[str] | None = None) -> None:
             "person",
         ),
     )
-    _WORK.finish_unit("pull person demographics", f"rows={persons.height:,}")
 
-    _WORK.start_unit(
-        "pull censor (observation-period end + aou_death)",
-        "censor_seconds = LEAST(observation_period_end, death_date) — death is a hard censor",
-    )
     censor = _cache_parquet(
         cache_dir / "censor.parquet",
         lambda: _arrow_to_polars(
@@ -2166,9 +2107,7 @@ def main(argv: list[str] | None = None) -> None:
             "censor",
         ),
     )
-    _WORK.finish_unit("pull censor (observation-period end + aou_death)", f"rows={censor.height:,}")
 
-    _WORK.start_unit("build subject metadata", "row offsets, demographics, censoring, deterministic split labels")
     offsets = (
         final_events_lf.with_row_index("row")
         .group_by("subject_id", maintain_order=True)
@@ -2206,19 +2145,12 @@ def main(argv: list[str] | None = None) -> None:
     )
     subjects = _cache_parquet(subjects_path, lambda: subjects)
     _publish(subjects_path, out_dir / "subjects.parquet")
-    _WORK.finish_unit("build subject metadata", f"subjects={subjects.height:,}")
 
-    _WORK.start_unit("summarize ETL artifacts", "counting split rows and final artifact dimensions")
     split_counts = subjects.group_by("split").agg(pl.len().alias("n")).sort("split")
     split_summary = "  ".join(f"{row['split']}={row['n']:,}" for row in split_counts.iter_rows(named=True))
-    _WORK.finish_unit(
-        "summarize ETL artifacts",
-        f"vocab={len(set(atom_idx.values())):,}  "
-        f"events={final_rows:,}  "
-        f"subjects={subjects.height:,}  "
-        f"magnitude_atoms={len(stats):,}  "
-        f"split[{split_summary}]  "
-        f"out_dir={out_dir}",
+    _log(
+        f"ETL done: vocab={len(set(atom_idx.values())):,} events={final_rows:,} subjects={subjects.height:,} "
+        f"magnitude_atoms={len(stats):,} split[{split_summary}] out_dir={out_dir}"
     )
 
 
