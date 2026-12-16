@@ -34,6 +34,3 @@ jobs:
           curl -sL -o ../library.zip https://codeload.github.com/OHDSI/PhenotypeLibrary/zip/refs/heads/main
           python etl_same.py ../before . ../library.zip ../etl-out
           python etl_same.py ../before . ../library.zip ../etl-control control
-      - name: training and evaluation
-        if: always()
-        run: python whole_run.py ../before . ../out

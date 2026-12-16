@@ -81,7 +81,7 @@ def execute(sql, params):
     out = sqlglot.transpile(sql, read="bigquery", write="duckdb")[0].replace("COUNT_PEOPLE(cid_sketches.sketch)", "LEN(LIST_DISTINCT(FLATTEN(LIST(cid_sketches.sketch))))")
     result = con.execute(out); return result.to_arrow_table() if hasattr(result, "to_arrow_table") else result.fetch_arrow_table()
 class Job:
-    state = "DONE"; error_result = None; timeline = []; query_plan = []; slot_millis = 0; schema = None; job_id = "job"; ended = None
+    state = "DONE"; error_result = None; timeline = []; query_plan = []; slot_millis = 0; schema = None; job_id = "job"; ended = None; _properties = {}
     def __init__(self, sql, params):
         ran.append(sql)
         found = re.search(r"uri = '([^']+)'", sql) if "EXPORT DATA" in sql else None
