@@ -54,7 +54,7 @@ from genterp.data import (
 )
 from genterp.progress import ProgressLogger, count_parameters
 from genterp.runtime import TorchRuntime, accelerator_label, configure_torch_runtime, move_batch_to_device
-from genterp.train import GenterpForCausalLM, ensure_loaded_ancestors, final_model_path
+from genterp.train import GenterpForCausalLM, final_model_path
 from genterp.vocab import newest_etl_cache
 
 LANDMARK_AGE_MIN_DAYS = 40.0 * 365.25
@@ -475,7 +475,6 @@ def cindex_by_disease(
         results[disease.name] = {
             "n_eligible": n_eligible,
             "prior_cases": len(eligible) - n_eligible,
-            "bootstrap_resamples": bootstrap_resamples,
             **max(per_horizon, key=lambda row: row["horizon_years"]),
             "per_horizon": per_horizon,
         }
@@ -523,11 +522,7 @@ def load_for_eval(
     if final is None:
         raise SystemExit(f"no final model under {runs_dir}; run genterp.train first")
     model = GenterpForCausalLM.from_pretrained(final).to(runtime.device).eval().requires_grad_(False)
-    ancestor_source = ensure_loaded_ancestors(model, etl_dir)
-    logger.log(
-        "model loaded",
-        f"device={accelerator_label(runtime)} path={final} params={count_parameters(model):,} ancestors={ancestor_source}",
-    )
+    logger.log("model loaded", f"device={accelerator_label(runtime)} path={final} params={count_parameters(model):,}")
     vocab = AtomVocab(dict(json.loads((etl_dir / "vocab.json").read_text())))
     cohort = prepare_cindex_cohort(etl_dir, vocab, pin_memory=runtime.dataloader_pin_memory)
     logger.log("cohort ready", f"subjects={len(cohort.subjects):,} diseases={len(cohort.diseases)}")
@@ -573,6 +568,7 @@ def main(argv: list[str] | None = None) -> None:
         "phenotype_info": {disease.name: disease.info for disease in cohort.diseases},
         "results": results,
         "summary": summary,
+        "bootstrap_resamples": BOOTSTRAP_RESAMPLES,
     }, indent=2))
     out_npz = runs_dir / "cindex_arrays.npz"
     np.savez_compressed(

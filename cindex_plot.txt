@@ -170,8 +170,7 @@ ax_forest.set_yticks(y); ax_forest.set_yticklabels(labels, fontsize=10)
 ax_forest.set_xlabel("Harrell's C-index  (right-censored, 10-year horizon)")
 ax_forest.set_xlim(0.30, 1.0)
 ax_forest.set_title(
-    f"Forest plot — {meta['results'][next(iter(meta['results']))].get('bootstrap_resamples', 0)} "
-    f"bootstrap resamples per disease",
+    f"Forest plot — {meta['bootstrap_resamples']} bootstrap resamples per disease",
     loc="left",
 )
 ax_forest.legend(loc="lower right")

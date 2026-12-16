@@ -208,6 +208,7 @@ def main(argv: list[str] | None = None) -> None:
         "unfinished_chain_frac": unfinished_frac,
         "results": results,
         "summary": summary,
+        "bootstrap_resamples": BOOTSTRAP_RESAMPLES,
     }, indent=2))
     print(f"wrote {out_json}")
 
