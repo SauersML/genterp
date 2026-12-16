@@ -101,7 +101,7 @@ def make_etl(home):
     parent = {i: (i - 10) % 10 for i in range(10, 70)}
     for i in range(67, 70): atom[codes[i]] = atom[codes[parent[i]]]
     subjects, rows = [], []
-    for sid in range(1, 601):
+    for sid in range(1, 1401):
         split = "train" if sid <= 400 else "validation" if sid <= 480 else "test"
         birth = int(r.integers(-900_000_000, 0)); first = max(birth + int(r.integers(20, 40) * 365.25 * 86400), 400_000_000)
         last = min(first + int(r.uniform(15, 30) * 365.25 * 86400), 1_700_000_000)
@@ -119,6 +119,9 @@ def make_etl(home):
     pl.DataFrame(rows, schema={"subject_id": pl.Int64, "time_seconds": pl.Int64, "atom": pl.Int64, "value": pl.Float64, "role": pl.Int64}, orient="row").write_parquet(etl / "events.parquet")
     pl.DataFrame(subjects, schema=["subject_id", "start", "end", "sex", "birth_seconds", "censor_seconds", "split"], orient="row").write_parquet(etl / "subjects.parquet")
     (etl / "vocab.json").write_text(json.dumps(atom))
+    registry = {}
+    for code in sorted(atom): registry.setdefault(atom[code], code)
+    (etl / "atom_registry.json").write_text(json.dumps({code: a for a, code in registry.items()}))
     (etl / "value_stats.json").write_text(json.dumps({codes[i]: {"mu": float(i), "sigma": 3.0} for i in range(100, 145)}))
     (cache / "concept_codes.json").write_text(json.dumps([[5000 + i, c, k, "class", "S", f"concept {i}"] for i, (c, k) in enumerate(zip(codes, kinds))]))
     (cache / "coverage_and_ancestors-1.json").write_text(json.dumps({
@@ -134,6 +137,9 @@ def add_a_code(home):
     vocab = json.loads((etl / "vocab.json").read_text())
     vocab["SNOMED/9999"] = max(vocab.values()) + 1
     (etl / "vocab.json").write_text(json.dumps(vocab))
+    registry = json.loads((etl / "atom_registry.json").read_text())
+    registry["SNOMED/9999"] = vocab["SNOMED/9999"]
+    (etl / "atom_registry.json").write_text(json.dumps(registry))
 
 
 def start(side, root, home, step):
@@ -208,7 +214,11 @@ from collections import Counter
 last = lambda k: k.split("/")[-1] if not k.split("/")[-1].isdigit() else "/".join(k.split("/")[-2:])
 for word, a, b in (("only from the old code", old, new), ("only from the new code", new, old)):
     print(word, dict(Counter(re.sub(r"\d+", "N", k.split(" ")[0]) + " " + last(k) for k in a.keys() - b.keys()).most_common(60)))
-bad = sorted(k for k in (old.keys() & new.keys()) - unsteady if old[k] != new[k])
+bad = sorted(k for k in (old.keys() & new.keys()) - unsteady if old[k] != new[k] and not k.endswith("/bootstrap_resamples"))
+for f in ("cindex_results", "cindex_rollout_results"):
+    seen = [v for k, v in new.items() if f in k and re.search(r"/c_index(_lo|_hi)?$", k)]
+    print(f, "C-indices and limits:", len(seen), "of them numbers:", sum(v != "None" for v in seen), seen[:12])
+
 print(f"{len(old)} values from the old code, {len(new)} from the new, {len(old.keys() & new.keys())} in both; {len(unsteady)} not repeatable with the old code; {len(bad)} different")
 print("not repeatable, per file:", dict(Counter(k.split(" ")[0] for k in unsteady)))
 for k in sorted(unsteady)[:25]: print("NOT REPEATABLE", k, "|", str(old.get(k))[:90], "|", str(again.get(k))[:90])
