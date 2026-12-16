@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 import transformers
+from safetensors.torch import load_file, save_file
 from transformers.trainer_pt_utils import LengthGroupedSampler
 
 from genterp.data import collate
@@ -302,6 +305,33 @@ def test_ancestors_round_trip_through_save_pretrained(tmp_path: Path):
 
     assert loaded.model.embed.has_ancestors()
     assert torch.equal(loaded.model.embed.weight, model.model.embed.weight)
+
+
+def _save_as_an_older_version(model: GenterpForCausalLM, path: Path, **options) -> None:
+    model.save_pretrained(path)
+    config = json.loads((path / "config.json").read_text())
+    config["genterp_cfg"] |= {"n_ancestor_cols": 2, "bag_loss_weight": 0.0, "bag_loss_negatives": 256, "per_subject_loss_norm": False, **options}
+    (path / "config.json").write_text(json.dumps(config))
+    weights = load_file(path / "model.safetensors")
+    del weights["model.embed.ancestor_concepts"]
+    save_file(weights, path / "model.safetensors", metadata={"format": "pt"})
+
+
+def test_a_model_saved_by_an_older_version_loads(tmp_path: Path):
+    model = _model_with_ancestors([[0, 0], [1, 0], [2, 3]], [10, 20, 30])
+    _save_as_an_older_version(model, tmp_path)
+
+    loaded = GenterpForCausalLM.from_pretrained(tmp_path)
+
+    assert torch.equal(loaded.model.embed.weight, model.model.embed.weight)
+
+
+@pytest.mark.parametrize("option", [{"per_subject_loss_norm": True}, {"bag_loss_weight": 0.5}])
+def test_a_model_trained_with_a_retired_option_is_refused(tmp_path: Path, option: dict):
+    _save_as_an_older_version(_model_with_ancestors([[0], [1]], [10]), tmp_path, **option)
+
+    with pytest.raises(ValueError, match=next(iter(option))):
+        GenterpForCausalLM.from_pretrained(tmp_path)
 
 
 def test_ancestor_vectors_follow_their_concepts():

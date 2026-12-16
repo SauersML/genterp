@@ -39,6 +39,10 @@ FINAL_POINTER_FILE = "final_checkpoint.json"
 ANCESTORS_FILE = "ancestors.npz"
 ATOM_REGISTRY_FILE = "atom_registry.json"
 ANCESTOR_TABLE_KEYS = ("model.embed.ancestor_ids", "model.embed.ancestor_concepts")
+ANCESTOR_VECTORS_KEY = "model.embed.ancestor_embedding.weight"
+# Options of older versions that saved models still name, with the value that turned them off.
+# None: the value never mattered on its own.
+RETIRED_OPTIONS = {"per_subject_loss_norm": False, "bag_loss_weight": 0.0, "bag_loss_negatives": None, "n_ancestor_cols": None}
 CHECKPOINT_RE = re.compile(r"^checkpoint-(\d+)$")
 
 
@@ -84,7 +88,11 @@ class GenterpHFConfig(transformers.PretrainedConfig):
     model_type = "genterp"
 
     def __init__(self, **kwargs):
-        self.genterp_cfg: dict = kwargs.pop("genterp_cfg", {})
+        saved = kwargs.pop("genterp_cfg", {})
+        used = [name for name, off in RETIRED_OPTIONS.items() if off is not None and saved.get(name, off) != off]
+        if used:
+            raise ValueError(f"this model was trained with options that no longer exist: {', '.join(used)}")
+        self.genterp_cfg: dict = {name: value for name, value in saved.items() if name not in RETIRED_OPTIONS}
         super().__init__(**kwargs)
 
 
@@ -151,15 +159,18 @@ class GenterpForCausalLM(transformers.PreTrainedModel):
         """
         embed = self.model.embed
         table, concepts = (state_dict.get(key, torch.zeros(0, dtype=torch.long)) for key in ANCESTOR_TABLE_KEYS)
-        same_size = len(table) == len(embed.ancestor_ids) and len(concepts) == len(embed.ancestor_concepts)
+        vectors = state_dict.get(ANCESTOR_VECTORS_KEY, torch.zeros(0))
+        same_size = len(table) == len(embed.ancestor_ids) and vectors.shape == embed.ancestor_embedding.weight.shape
         if same_size and not embed.has_ancestors():
+            # An older file does not name the concepts, but its own table and vectors belong together.
+            concepts = concepts if len(concepts) else embed.ancestor_concepts
             embed.set_ancestors(table, concepts)
 
         ancestor_rows = None
         if not torch.equal(concepts.cpu(), embed.ancestor_concepts.cpu()):
             row_of = {concept: row for row, concept in enumerate(embed.ancestor_concepts.tolist(), 1)}
             ancestor_rows = [(0, 0), *((row, row_of[c]) for row, c in enumerate(concepts.tolist(), 1) if c in row_of)]
-        rows_of = {**dict.fromkeys(self._vocab_axis_keys, self._atom_rows), "model.embed.ancestor_embedding.weight": ancestor_rows}
+        rows_of = {**dict.fromkeys(self._vocab_axis_keys, self._atom_rows), ANCESTOR_VECTORS_KEY: ancestor_rows}
 
         own = super().state_dict()
         loaded = dict(state_dict)
