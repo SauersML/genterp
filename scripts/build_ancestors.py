@@ -21,24 +21,7 @@ from pathlib import Path
 
 import numpy as np
 
-
-def _find_etl_cache(etl_dir: Path) -> Path:
-    cache_root = etl_dir / "cache"
-    candidates = [d for d in cache_root.iterdir() if d.is_dir() and (d / "concept_codes.json").is_file()]
-    if not candidates:
-        raise SystemExit(f"no ETL cache under {cache_root} — run aou_etl.py first")
-    return max(candidates, key=lambda d: d.stat().st_mtime)
-
-
-def _latest_coverage_and_ancestors(cache_dir: Path) -> Path:
-    files = sorted(
-        cache_dir.glob("coverage_and_ancestors-*.json"),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-    if not files:
-        raise SystemExit(f"no coverage_and_ancestors-*.json under {cache_dir}")
-    return files[0]
+from genterp.vocab import newest_etl_cache
 
 
 def _fingerprint(*paths: Path) -> str:
@@ -55,11 +38,8 @@ def build_ancestors(etl_dir: Path, output: Path) -> dict[str, object]:
     vocab_path = etl_dir / "vocab.json"
     if not vocab_path.is_file():
         raise SystemExit(f"missing {vocab_path}")
-    cache_dir = _find_etl_cache(etl_dir)
-    ca_path = _latest_coverage_and_ancestors(cache_dir)
-    cc_path = cache_dir / "concept_codes.json"
+    cc_path, ca_path = newest_etl_cache(etl_dir)
     print(f"  vocab        : {vocab_path}")
-    print(f"  cache_dir    : {cache_dir}")
     print(f"  ancestors    : {ca_path}")
     print(f"  concept_codes: {cc_path}")
 
@@ -84,11 +64,8 @@ def build_ancestors(etl_dir: Path, output: Path) -> dict[str, object]:
     n_atoms = max(code_to_atom.values()) + 1
     print(f"  loaded vocab : codes={len(code_to_atom):,} atoms={n_atoms:,}")
 
-    cc_pairs = json.loads(cc_path.read_text())
-    # Rows are [cid, code] or [cid, code, domain, class, name].
-    cid_to_code: dict[int, str] = {int(entry[0]): str(entry[1]) for entry in cc_pairs}
-    code_to_cid: dict[str, int] = {code: cid for cid, code in cid_to_code.items()}
-    print(f"  loaded codes : {len(cid_to_code):,} concept ids")
+    code_to_cid = {str(code): int(cid) for cid, code, *_ in json.loads(cc_path.read_text())}
+    print(f"  loaded codes : {len(code_to_cid):,} codes")
 
     cov_anc = json.loads(ca_path.read_text())
     # The full closure reaches thousands of ancestors per atom, and the embedding

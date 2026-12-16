@@ -55,6 +55,8 @@ Known limits:
 - The landmark needs enough follow-up after it, so people who leave the data
   early are not evaluated.
 - The C-index score freezes the history at the landmark.
+- Diseases of one sex are scored over everybody, which makes them look easier to
+  predict than they are.
 - Codes recorded at the same instant are not modelled jointly.
 
 ## Develop

@@ -4,7 +4,14 @@ from types import SimpleNamespace
 
 import torch
 
-from genterp.runtime import GIB, TorchRuntime, accelerator_label, batch_size_for_cuda_memory, configure_torch_runtime, get_torch_runtime
+from genterp.runtime import (
+    GIB,
+    TorchRuntime,
+    accelerator_label,
+    batch_size_for_cuda_memory,
+    configure_torch_runtime,
+    get_torch_runtime,
+)
 
 
 def test_cuda_batch_size_scales_with_visible_memory():

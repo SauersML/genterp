@@ -56,6 +56,7 @@ def test_tiny_filter_lands_in_per_domain_sql(monkeypatch):
 def test_main_parses_tiny_flag_and_rejects_unknown(monkeypatch):
     """main() exposes --tiny through argparse so `run.sh --tiny` propagates."""
     import argparse
+
     import pytest
 
     # Quick-exit main() before it tries to talk to BigQuery: swap WORKSPACE_CDR check.

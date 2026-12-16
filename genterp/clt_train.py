@@ -19,7 +19,13 @@ from transformers.trainer_pt_utils import LengthGroupedSampler
 
 from genterp.data import CohortDataset, EventStore, collate
 from genterp.progress import ProgressLogger, count_parameters
-from genterp.runtime import GIB, TorchRuntime, accelerator_label, configure_torch_runtime, move_batch_to_device
+from genterp.runtime import (
+    GIB,
+    TorchRuntime,
+    accelerator_label,
+    configure_torch_runtime,
+    move_batch_to_device,
+)
 from genterp.train import (
     GenterpForCausalLM,
     atomic_write_json,
@@ -60,19 +66,6 @@ class CLTTrainingConfig:
         for name, value in asdict(self).items():
             if name not in ("weight_decay", "seed") and value <= 0:
                 raise ValueError(f"{name} must be > 0")
-
-
-def _autocast_dtype(runtime: TorchRuntime) -> torch.dtype | None:
-    if runtime.bf16:
-        return torch.bfloat16
-    if runtime.fp16:
-        return torch.float16
-    return None
-
-
-def _autocast_context(runtime: TorchRuntime) -> torch.autocast:
-    dtype = _autocast_dtype(runtime)
-    return torch.autocast(device_type=runtime.device.type, dtype=dtype, enabled=dtype is not None)
 
 
 def iter_activation_chunks(
@@ -167,7 +160,7 @@ def evaluate_clt(
     try:
         for batch in islice(dataloader, max_batches):
             batch = move_batch_to_device(batch, runtime.device)
-            with _autocast_context(runtime):
+            with runtime.autocast():
                 pre_mlp, mlp_out = harvest_transcoder_acts(base_model, batch)
                 for pre_chunk, target_chunk in iter_activation_chunks(
                     pre_mlp,
@@ -318,7 +311,7 @@ def train_clt(
             for batch in train_dataloader:
                 had_batch = True
                 batch = move_batch_to_device(batch, runtime.device)
-                with _autocast_context(runtime):
+                with runtime.autocast():
                     pre_mlp, mlp_out = harvest_transcoder_acts(base, batch)
                 yield from iter_activation_chunks(
                     pre_mlp,
@@ -336,7 +329,7 @@ def train_clt(
     steps = islice(activation_chunks(), training_cfg.steps)
     for step, (pre_chunk, target_chunk) in enumerate(steps, start=start_step + 1):
         opt.zero_grad(set_to_none=True)
-        with _autocast_context(runtime):
+        with runtime.autocast():
             metrics = clt.loss(pre_chunk, target_chunk)
         scaler.scale(metrics["loss"]).backward()
         scaler.unscale_(opt)

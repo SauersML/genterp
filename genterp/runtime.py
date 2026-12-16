@@ -31,6 +31,11 @@ class TorchRuntime:
     dataloader_prefetch_factor: int | None
     auto_find_batch_size: bool
 
+    def autocast(self) -> torch.autocast:
+        """Mixed precision as in training, or full precision where the device has none."""
+        dtype = torch.bfloat16 if self.bf16 else torch.float16 if self.fp16 else None
+        return torch.autocast(device_type=self.device.type, dtype=dtype, enabled=dtype is not None)
+
 
 def batch_size_for_cuda_memory(total_memory: int) -> int:
     if total_memory < 14 * GIB:

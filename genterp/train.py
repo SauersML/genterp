@@ -320,7 +320,6 @@ class GenterpTrainer(transformers.Trainer):
         runtime: TorchRuntime | None = None,
         reset_training_state_on_resume: bool = False,
         cindex_cohort: CindexCohort | None = None,
-        cindex_every_n_evals: int = 1,
         **kwargs,
     ):
         self.runtime = runtime
@@ -330,10 +329,8 @@ class GenterpTrainer(transformers.Trainer):
         self._loss_accum_eval: dict[str, list[torch.Tensor]] = {}
         # Subject group -> (sum of mean losses, subjects), for the worst-group eval loss.
         self._group_eval_accum: dict[str, tuple[float, float]] = {}
-        # Scored every n-th eval, so its curve is in trainer_state.json beside eval_loss.
+        # Scored at every eval, so its curve is in trainer_state.json beside eval_loss.
         self._cindex_cohort = cindex_cohort
-        self._cindex_every_n_evals = max(1, int(cindex_every_n_evals))
-        self._cindex_eval_count = 0
         super().__init__(*args, **kwargs)
         if runtime is not None and runtime.device.type == "cuda" and not runtime.use_data_parallel:
             self.args._n_gpu = 1
@@ -582,43 +579,20 @@ class GenterpTrainer(transformers.Trainer):
         output = super().evaluation_loop(*args, **kwargs)
         if self._cindex_cohort is None:
             return output
-        self._cindex_eval_count += 1
-        if self._cindex_eval_count % self._cindex_every_n_evals != 0:
-            return output
         try:
             # Local import to avoid the import cycle: eval_cindex imports from train.
-            from genterp.eval_cindex import run_cindex
-            autocast_dtype = (
-                torch.bfloat16 if (self.runtime and self.runtime.bf16)
-                else torch.float16 if (self.runtime and self.runtime.fp16)
-                else None
-            )
-            device = self.runtime.device if self.runtime is not None else next(self.model.parameters()).device
+            from genterp.eval_cindex import cindex_by_disease, score_risks
+
             # self.model can be a stale copy; score the weights being trained.
-            wrapped = getattr(self, "model_wrapped", None)
-            if wrapped is not None and hasattr(self, "accelerator"):
-                try:
-                    live_model = self.accelerator.unwrap_model(wrapped)
-                except Exception:
-                    live_model = self.model
-            else:
-                live_model = self.model
-            cindex_results = run_cindex(
-                live_model, self._cindex_cohort,
-                device=device, autocast_dtype=autocast_dtype,
-            )
+            live_model = self.accelerator.unwrap_model(self.model_wrapped)
+            risks = score_risks(live_model, self._cindex_cohort, self.runtime)
             c_values: list[float] = []
-            for name, m in cindex_results.items():
-                # "__summary__" is no disease.
-                if name.startswith("_"):
+            for name, result in cindex_by_disease(self._cindex_cohort, risks[:, None]).items():
+                if result["c_index"] is None:
                     continue
-                key_safe = name.lower().replace(" ", "_").replace("(", "").replace(")", "").replace(".", "")
-                c = m.get("c_index")
-                if c is None:
-                    continue
-                c_f = float(c)  # type: ignore[arg-type]
-                output.metrics[f"eval_cindex_{key_safe}"] = c_f
-                c_values.append(c_f)
+                key = name.lower().replace(" ", "_").replace("(", "").replace(")", "").replace(".", "")
+                output.metrics[f"eval_cindex_{key}"] = result["c_index"]
+                c_values.append(result["c_index"])
             if c_values:
                 output.metrics["eval_cindex_mean"] = float(np.mean(c_values))
                 output.metrics["eval_cindex_n_diseases"] = len(c_values)
@@ -1122,27 +1096,16 @@ def main(argv: list[str] | None = None) -> None:
 
     cindex_cohort = None
     try:
-        from genterp.eval_cindex import (
-            DEFAULT_SWEEP_TOP_N,
-            build_cohort_condition_phenotypes,
-            prepare_cindex_cohort,
-        )
-        sweep_phenotypes = build_cohort_condition_phenotypes(etl, top_n=DEFAULT_SWEEP_TOP_N)
-        if not sweep_phenotypes:
-            raise SystemExit(
-                "OHDSI sweep returned no phenotypes — ohdsi_disease_phenotypes.json "
-                "missing from ETL cache. Re-run scripts/aou_etl.py to build the "
-                "OHDSI PhenotypeLibrary canonical disease list."
-            )
+        from genterp.eval_cindex import prepare_cindex_cohort
+
         cindex_cohort = prepare_cindex_cohort(
             etl, vocab,
             events=event_store,
             pin_memory=runtime.dataloader_pin_memory,
-            phenotypes=sweep_phenotypes,
             max_subjects=CINDEX_MAX_SUBJECTS_IN_LOOP,
             split="validation",
         )
-        setup.log("C-index cohort", f"subjects={len(cindex_cohort.subjects):,} diseases={len(cindex_cohort.disease_names)}")
+        setup.log("C-index cohort", f"subjects={len(cindex_cohort.subjects):,} diseases={len(cindex_cohort.diseases)}")
     except Exception as exc:  # noqa: BLE001 — survival eval is optional; never block training
         print(f"[cindex] cohort prep skipped: {type(exc).__name__}: {exc}")
 
@@ -1156,7 +1119,6 @@ def main(argv: list[str] | None = None) -> None:
         runtime=runtime,
         reset_training_state_on_resume=reset_training_state,
         cindex_cohort=cindex_cohort,
-        cindex_every_n_evals=1,
         callbacks=[RuntimeStateCallback(runtime, current_atom_registry), VerboseTrainerProgressCallback()],
     )
     trainer.train(resume_from_checkpoint=resume_checkpoint)

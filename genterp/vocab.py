@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from pathlib import Path
 
 PAD_ATOM_ID = 0
 FIRST_ATOM_ID = 1
@@ -32,6 +33,18 @@ def collapse_targets(
         best, _ = min(eligible, key=lambda ah: (coverage[ah[0]], ah[1], ah[0]))
         targets[c] = best
     return targets
+
+
+def newest_etl_cache(etl_dir: Path) -> tuple[Path, Path]:
+    """The concept_codes.json and coverage_and_ancestors-*.json of the latest ETL run."""
+    codes = max(etl_dir.glob("cache/*/concept_codes.json"), key=lambda p: p.parent.stat().st_mtime, default=None)
+    if codes is None:
+        raise FileNotFoundError(f"no ETL cache under {etl_dir / 'cache'}; run scripts/aou_etl.py first")
+    closures = codes.parent.glob("coverage_and_ancestors-*.json")
+    closure = max(closures, key=lambda p: p.stat().st_mtime, default=None)
+    if closure is None:
+        raise FileNotFoundError(f"no coverage_and_ancestors-*.json under {codes.parent}")
+    return codes, closure
 
 
 def validate_atom_registry(registry: dict[str, int]) -> None:
