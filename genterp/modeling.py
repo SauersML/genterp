@@ -573,10 +573,9 @@ class MarkedTPPHead(nn.Module):
         hidden: torch.Tensor,
         delta_t: torch.Tensor,
         target: torch.Tensor,
-        reduction: str = "sum",
     ) -> torch.Tensor:
         if target.numel() == 0:
-            return hidden.sum() * 0.0 if reduction == "sum" else hidden.new_zeros(0)
+            return hidden.sum() * 0.0
         features = self.mark_features(hidden, delta_t)
         k = min(self.sampled_mark_negatives, max(self.n_marks - 1, 1))
         negatives = self._sample_mark_negatives(k)
@@ -591,7 +590,7 @@ class MarkedTPPHead(nn.Module):
         negative_logits = negative_logits - (k * q_neg).log().to(negative_logits.dtype)
         logits = torch.cat([target_logits, negative_logits], dim=-1).float()
         labels = torch.zeros(logits.shape[0], dtype=torch.long, device=logits.device)
-        return F.cross_entropy(logits, labels, reduction=reduction)
+        return F.cross_entropy(logits, labels, reduction="sum")
 
     def exact_mark_nll(self, hidden: torch.Tensor, delta_t: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         return F.nll_loss(self.mark_log_probs(hidden, delta_t), target.long(), reduction="sum")
@@ -671,9 +670,6 @@ class GenterpConfig:
     # next time group as a set, with the same mark projection.
     bag_loss_weight: float = 0.0
     bag_loss_negatives: int = 256
-    # False: every event counts the same in the loss. True: every subject does.
-    # Changes ``loss`` only; the reported metrics stay event-weighted.
-    per_subject_loss_norm: bool = False
 
 
 class Genterp(nn.Module):
@@ -819,7 +815,6 @@ class Genterp(nn.Module):
             bag_loss_weight=self.cfg.bag_loss_weight,
             bag_loss_negatives=self.cfg.bag_loss_negatives,
             pad_atom_idx=self.cfg.pad_atom_idx,
-            per_subject_norm=self.cfg.per_subject_loss_norm,
         )
 
 
@@ -905,7 +900,6 @@ def marked_tpp_value_loss(
     bag_loss_weight: float = 0.0,
     bag_loss_negatives: int = 256,
     pad_atom_idx: int = 0,
-    per_subject_norm: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Joint NLL: marked-TPP (time + mark) + value (robust z-space density) + right-censoring.
 
@@ -1026,35 +1020,7 @@ def marked_tpp_value_loss(
     per_subject_time_sum = _subject_sum(time_subject, -real_time_lp.detach())
     per_subject_real_count = _subject_sum(subject[real_mask], torch.ones_like(mark_target, dtype=torch.float32))
 
-    if per_subject_norm:
-        # Average each head over the tokens of a subject, then over the subjects that have any.
-        def _subject_mean(index: torch.Tensor, token_loss: torch.Tensor) -> torch.Tensor:
-            if token_loss.numel() == 0:
-                return hidden.sum() * 0.0
-            counts = _subject_sum(index, torch.ones_like(token_loss))
-            active = counts > 0
-            return (_subject_sum(index, token_loss)[active] / counts[active]).mean().to(hidden.dtype)
-
-        # The exact-mark term corrects a sum over the whole batch and has no share
-        # per subject, so the mark loss is the sampled softmax alone.
-        if tpp.training:
-            mark_token_loss = tpp.sampled_mark_nll(mark_hidden, delta_mark, mark_target, reduction="none")
-        else:
-            mark_token_loss = -mark_lp
-        time_total = _subject_mean(time_subject, -real_time_lp)
-        censor_total = _subject_mean(subject[any_mask][~real_any], -censor_time_ls)
-        mark_total = _subject_mean(subject[real_mask], mark_token_loss)
-        value_total = _subject_mean(subject[mag_mask], value_nll_tokens)
-        total = (
-            time_total
-            + mark_total
-            + value_weight * value_total
-            + censor_weight * censor_total
-            + weighted_mark_z_loss
-            + weighted_bag_nll
-        )
-    else:
-        total = time_nll + mark_nll + value_weight * value_nll + censor_weight * censor_nll + weighted_mark_z_loss + weighted_bag_nll
+    total = time_nll + mark_nll + value_weight * value_nll + censor_weight * censor_nll + weighted_mark_z_loss + weighted_bag_nll
 
     return {
         "loss": total,
