@@ -31,9 +31,33 @@ WindowPolicy = Literal["last", "random", "mixed"]
 # Role enum mirrors ``scripts/aou_etl.py``. Kept in sync by hand because
 # importing the ETL script at training time would drag BigQuery deps in.
 ROLE_UNKNOWN = 255  # sentinel for events.parquet predating the role column
+ROLE_DEATH = 9
 ROLE_DEMOGRAPHIC_RACE = 10
 ROLE_DEMOGRAPHIC_ETHNICITY = 11
 STATIC_ROLES = frozenset({ROLE_DEMOGRAPHIC_RACE, ROLE_DEMOGRAPHIC_ETHNICITY})
+
+
+def split_static_and_events(
+    atoms: np.ndarray, times: np.ndarray, roles: np.ndarray, birth_seconds: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return ``(static_idx, event_idx, age_days)`` for one subject's rows.
+
+    The single definition of "what is an event", shared by training, mark
+    counts and the landmark evals. PAD atoms, rows before birth, and rows
+    after the day of death are not events. Files that predate the role column
+    use the legacy rule: anything in the first half day of life is static.
+    """
+    age_days = (times - float(birth_seconds)) / 86400.0
+    if roles.size and bool((roles == ROLE_UNKNOWN).all()):
+        is_static = age_days <= 0.5
+    else:
+        is_static = np.isin(roles, list(STATIC_ROLES))
+    real = atoms != PAD_ATOM
+    is_event = ~is_static & real & (age_days >= 0.0)
+    death_times = times[roles == ROLE_DEATH]
+    if death_times.size:
+        is_event &= times < int(death_times.min()) + 86400
+    return np.flatnonzero(is_static & real), np.flatnonzero(is_event), age_days
 
 
 def _derive_event_groups(times: np.ndarray) -> np.ndarray:
@@ -100,13 +124,18 @@ def _shuffle_same_time(event_idx: np.ndarray, times: np.ndarray) -> np.ndarray:
     return out
 
 
-def _drop_events(event_idx: np.ndarray, *, drop_prob: float) -> np.ndarray:
+def _drop_events(event_idx: np.ndarray, times: np.ndarray, *, drop_prob: float) -> np.ndarray:
+    """Randomly thin same-time atom sets, never emptying a timestamp.
+
+    Dropping every atom at a timestamp would merge two gaps into one that the
+    subject never had, which is a false target for the time density.
+    """
     if drop_prob <= 0.0 or event_idx.size <= 1:
         return event_idx
     keep = np.random.random(event_idx.size) >= drop_prob
-    if keep.any():
-        return event_idx[keep]
-    return event_idx[-1:]
+    group = np.unique(times[event_idx], return_inverse=True)[1]
+    emptied = np.bincount(group, weights=keep) == 0
+    return event_idx[keep | emptied[group]]
 
 
 @dataclass
@@ -388,7 +417,6 @@ class CohortDataset(Dataset):
         in this pool, so this intentionally does not last-window truncate.
         """
         counts = np.zeros(n_atoms, dtype=np.float64)
-        static_role_list = list(STATIC_ROLES)
         for start, end, birth in zip(self.start, self.end, self.birth_seconds, strict=True):
             length = int(end) + 1 - int(start)
             if length <= 0:
@@ -396,14 +424,7 @@ class CohortDataset(Dataset):
             atoms = self.event_atoms.slice(int(start), length).to_numpy()
             times = self.event_times.slice(int(start), length).to_numpy()
             roles = self.event_roles.slice(int(start), length).to_numpy()
-            delta_days = (times - float(birth)) / 86400.0
-            # Same role-vs-delta_days fallback as __getitem__: pre-role
-            # events.parquet files use the legacy heuristic.
-            if roles.size and bool((roles == ROLE_UNKNOWN).all()):
-                non_static_mask = delta_days > 0.5
-            else:
-                non_static_mask = ~np.isin(roles, static_role_list)
-            event_atoms = atoms[non_static_mask & (delta_days >= 0.0) & (atoms != PAD_ATOM)]
+            event_atoms = atoms[split_static_and_events(atoms, times, roles, birth)[1]]
             if event_atoms.size:
                 counts += np.bincount(event_atoms, minlength=n_atoms)[:n_atoms]
         counts[PAD_ATOM] = 0.0
@@ -425,19 +446,7 @@ class CohortDataset(Dataset):
         times = self.event_times.slice(s, length).to_numpy()
         values = self.event_values.slice(s, length).to_numpy()
         roles = self.event_roles.slice(s, length).to_numpy()
-        delta_days = (times - birth) / 86400.0
-        real_atom = atoms != PAD_ATOM
-
-        # When events.parquet predates the role column, roles are all
-        # ROLE_UNKNOWN — fall back to the legacy delta_days <= 0.5 heuristic
-        # so static (demographic) tokens still get routed to the static
-        # prefix instead of the event stream.
-        if roles.size and bool((roles == ROLE_UNKNOWN).all()):
-            is_static = delta_days <= 0.5
-        else:
-            is_static = np.isin(roles, list(STATIC_ROLES))
-        static_idx = np.where(is_static & real_atom)[0]
-        event_idx_all = np.where((~is_static) & (delta_days >= 0.0) & real_atom)[0]
+        static_idx, event_idx_all, delta_days = split_static_and_events(atoms, times, roles, birth)
         event_idx = _select_window(
             event_idx_all,
             max_events=max_events,
@@ -445,9 +454,10 @@ class CohortDataset(Dataset):
             last_window_fraction=self.last_window_fraction,
             mixed_tail_weight=self.mixed_tail_weight,
         )
+        ends_mid_record = event_idx.size > 0 and event_idx[-1] != event_idx_all[-1]
         if self.same_time_shuffle:
             event_idx = _shuffle_same_time(event_idx, times)
-        event_idx = _drop_events(event_idx, drop_prob=self.event_drop_prob)
+        event_idx = _drop_events(event_idx, times, drop_prob=self.event_drop_prob)
 
         static_atoms_arr = atoms[static_idx]
         event_atoms_arr = atoms[event_idx]
@@ -459,7 +469,10 @@ class CohortDataset(Dataset):
         # [0, n_groups) — the model-side bag loss assumes that.
         event_groups_arr = _derive_event_groups(event_times_arr)
 
-        censor_age_days = (float(self.censor_seconds[idx]) - birth) / 86400.0
+        # A window that stops mid-record is not censored at the end of
+        # observation: more events follow it. NaN tells the loss to leave the
+        # survival term out instead of claiming an event-free remainder.
+        censor_age_days = float("nan") if ends_mid_record else (float(self.censor_seconds[idx]) - birth) / 86400.0
         return {
             "sex": int(self.sex[idx]),
             "static_atoms": [int(a) for a in static_atoms_arr.tolist()],

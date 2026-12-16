@@ -486,6 +486,20 @@ def _log_ndtr(x: torch.Tensor) -> torch.Tensor:
     return torch.where(x > -10.0, direct, tail)
 
 
+def _truncated_normal(floor: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
+    """Map uniforms ``u`` to standard normals conditioned on exceeding ``floor``.
+
+    Inverts the upper tail in float64 on the CPU (MPS has no float64). Past 30
+    standard deviations the tail probability nears underflow, so use the
+    Rayleigh form sqrt(a^2 - 2 log u), which is exact in the limit.
+    """
+    a = floor.detach().cpu().double()
+    u64 = u.detach().cpu().double().clamp(min=1e-300)
+    body = -torch.special.ndtri(u64 * torch.special.ndtr(-a))
+    tail = (a.square() - 2.0 * u64.log()).sqrt()
+    return torch.where(a > 30.0, tail, torch.maximum(body, a)).to(device=floor.device, dtype=floor.dtype)
+
+
 class ValueModulator(nn.Module):
     """Per-event multiplicative value modulation, conditioned on the concept itself.
 
@@ -764,7 +778,17 @@ class MarkedTPPHead(nn.Module):
         return z.pow(2).mean()
 
     @torch.no_grad()
-    def sample(self, hidden: torch.Tensor, generator: torch.Generator | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    def sample(
+        self,
+        hidden: torch.Tensor,
+        generator: torch.Generator | None = None,
+        min_delta_t: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Draw the next (Δt, mark).
+
+        ``min_delta_t`` conditions the draw on Δt > min_delta_t: the time each
+        subject is already known to have gone without an event.
+        """
         log_w, mu, log_sigma = self.time_params(hidden)
         # NaN/Inf guards: a destabilized value head can emit NaN/Inf for
         # log_w/mu/log_sigma. Categorical(logits=NaN) is undefined and
@@ -777,10 +801,22 @@ class MarkedTPPHead(nn.Module):
         # log_sigma is already clamped to [-5, 5] inside time_params; nan_to_num
         # belt-and-suspenders for the NaN case (clamp doesn't sanitize NaN).
         log_sigma = torch.nan_to_num(log_sigma, nan=0.0)
+        floor = None
+        if min_delta_t is not None:
+            # Standardized log floor per component; the component posterior
+            # given survival to the floor is w_k * S_k(floor).
+            log_floor = min_delta_t.to(mu.dtype).clamp(min=1e-6).log().unsqueeze(-1)
+            floor = (log_floor - mu) * (-log_sigma).exp()
+            log_w = log_w + _log_ndtr(-floor)
+            log_w = log_w - log_w.logsumexp(dim=-1, keepdim=True)
         k = self._sample_logits(log_w, generator)
         mu_k = mu.gather(-1, k.unsqueeze(-1)).squeeze(-1)
         sigma_k = log_sigma.gather(-1, k.unsqueeze(-1)).squeeze(-1).exp()
-        noise = torch.randn(mu_k.shape, generator=generator, device=mu_k.device, dtype=mu_k.dtype)
+        if floor is None:
+            noise = torch.randn(mu_k.shape, generator=generator, device=mu_k.device, dtype=mu_k.dtype)
+        else:
+            u = torch.rand(mu_k.shape, generator=generator, device=mu_k.device, dtype=mu_k.dtype)
+            noise = _truncated_normal(floor.gather(-1, k.unsqueeze(-1)).squeeze(-1), u)
         # Clamp log-delta-t to ~[1ms, 1e9 days ≈ 2.7M years] before exp so a
         # rogue mu can't produce inf delta_t (which would then make _phi(inf)
         # → NaN downstream).
@@ -1150,6 +1186,9 @@ def marked_tpp_value_loss(
 
     Real next event at t:    -log p(Δt|h_t) - log p(m|h_t, Δt) - has_mag · log p(z|h_t, e_m)
     Censoring:               -log S(Δt_c|h_last)
+
+    A NaN ``censor_age`` marks a window that stops mid-record. It has no
+    censoring term, because later events exist and are simply not shown.
     """
     h_pred = hidden[:, :-1]
     delta_real = event_ages[:, 1:] - event_ages[:, :-1]
@@ -1158,7 +1197,7 @@ def marked_tpp_value_loss(
     value_real = event_values[:, 1:]
     real_mask = (~event_pad[:, :-1]) & (~event_pad[:, 1:])
     time_real_mask = real_mask & (delta_real > float(min_time_delta_days))
-    censor_mask = (~event_pad[:, :-1]) & event_pad[:, 1:]
+    censor_mask = (~event_pad[:, :-1]) & event_pad[:, 1:] & torch.isfinite(censor_age).unsqueeze(-1)
     any_mask = time_real_mask | censor_mask
     n_real = real_mask.sum()
     n_time = time_real_mask.sum()
@@ -1183,16 +1222,21 @@ def marked_tpp_value_loss(
     delta_mark = delta_real.clamp(min=1e-6)[real_mask]
     mark_hidden = h_pred[real_mask]
     mark_target = target_real[real_mask]
+
+    def _spread(max_tokens: int) -> torch.Tensor:
+        """Evenly spaced token subset. Taking the first tokens would only ever
+        see the earliest events of the first subject in the batch."""
+        n = mark_target.numel()
+        return torch.linspace(0, n - 1, min(max(max_tokens, 1), n), device=hidden.device).long()
+
     if tpp.training:
         sampled_mark_loss = tpp.sampled_mark_nll(mark_hidden, delta_mark, mark_target)
         rho = min(max(tpp.exact_mark_loss_weight, 0.0), 1.0)
         if rho > 0.0 and mark_target.numel() > 0:
-            exact_tokens = min(max(tpp.exact_mark_loss_max_tokens, 1), mark_target.numel())
+            probe = _spread(tpp.exact_mark_loss_max_tokens)
             exact_mark_loss = tpp.exact_mark_nll(
-                mark_hidden[:exact_tokens],
-                delta_mark[:exact_tokens],
-                mark_target[:exact_tokens],
-            ) * (mark_target.numel() / exact_tokens)
+                mark_hidden[probe], delta_mark[probe], mark_target[probe]
+            ) * (mark_target.numel() / probe.numel())
         else:
             exact_mark_loss = sampled_mark_loss.detach() * 0.0
         mark_loss = (1.0 - rho) * sampled_mark_loss + rho * exact_mark_loss
@@ -1224,8 +1268,8 @@ def marked_tpp_value_loss(
     value_weight = (n_mag.float() / n_real_f).detach()
     censor_weight = (n_censor.float() / n_real_f).detach()
     if tpp.mark_z_loss_weight > 0.0 and mark_target.numel() > 0:
-        z_tokens = min(max(tpp.mark_z_loss_max_tokens, 1), mark_target.numel())
-        mark_z_loss = tpp.mark_z_loss(mark_hidden[:z_tokens], delta_mark[:z_tokens])
+        probe = _spread(tpp.mark_z_loss_max_tokens)
+        mark_z_loss = tpp.mark_z_loss(mark_hidden[probe], delta_mark[probe])
     else:
         mark_z_loss = hidden.sum() * 0.0
     weighted_mark_z_loss = tpp.mark_z_loss_weight * mark_z_loss
@@ -1304,7 +1348,7 @@ def marked_tpp_value_loss(
         censor_total = _per_subject_mean(-censor_time_ls, b_idx_censor)
 
         # Mark: rebuild per-token NLL. The exact-mark refinement is sampled
-        # over only the first ``exact_tokens`` mark targets, which has no
+        # over only a subset of the mark targets, which has no
         # well-defined per-subject decomposition (it's a bias correction on
         # the global sum). Under per-subject normalization we therefore
         # restrict the mark loss to the sampled-softmax NLL, which is the
