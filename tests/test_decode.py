@@ -189,7 +189,7 @@ def test_rollout_multi_horizon_snapshot_is_cumulative():
     one_subject_batch["landmark_age"] = last_age + 1.0
     horizon_offsets = (365.25, 5 * 365.25, 10 * 365.25)
 
-    risk = _rollout_subject_batch(
+    risk, _unfinished = _rollout_subject_batch(
         model, one_subject_batch,
         n_chains=4, max_steps=20,
         horizon_offsets_days=horizon_offsets,
@@ -235,12 +235,15 @@ def test_rollout_counts_hits_from_landmark_not_last_prefix_event():
     atom_to_disease = torch.zeros(cfg.n_atoms, 1, dtype=torch.bool)
     atom_to_disease[disease_atom, 0] = True
 
-    def sample(_hidden, generator=None):
+    floors = []
+
+    def sample(_hidden, generator=None, min_delta_t=None):
         del generator
+        floors.append(min_delta_t)
         return torch.full((1,), 5.0), torch.full((1,), disease_atom, dtype=torch.long)
 
     model_inner.tpp.sample = sample  # type: ignore[method-assign]
-    risk = _rollout_subject_batch(
+    risk, _unfinished = _rollout_subject_batch(
         model,
         one_subject_batch,
         n_chains=1,
@@ -253,6 +256,8 @@ def test_rollout_counts_hits_from_landmark_not_last_prefix_event():
 
     assert risk.shape == (1, 1, 1)
     assert risk[0, 0, 0].item() == 0.0
+    # The first draw is conditioned on the event-free gap up to the landmark.
+    torch.testing.assert_close(floors[0], torch.full((1,), 10.0), atol=1e-2, rtol=0)
 
 
 def test_decode_step_respects_advance_mask():
