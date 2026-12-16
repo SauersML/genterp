@@ -118,15 +118,6 @@ class _JumpReLU(torch.autograd.Function):
         return grad_x, grad_theta, None
 
 
-def _strict_upper_pairs(n_layers: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return (source_idx, target_idx) for the strict upper triangle (t > s)."""
-    pairs = [(s, t) for s in range(n_layers) for t in range(s + 1, n_layers)]
-    if not pairs:
-        return (torch.empty(0, dtype=torch.long), torch.empty(0, dtype=torch.long))
-    s_list, t_list = zip(*pairs, strict=True)
-    return torch.tensor(s_list, dtype=torch.long), torch.tensor(t_list, dtype=torch.long)
-
-
 class CrossLayerTranscoder(nn.Module):
     def __init__(self, cfg: CLTConfig):
         super().__init__()
@@ -143,7 +134,7 @@ class CrossLayerTranscoder(nn.Module):
             for s in range(L):
                 nn.init.normal_(self.diag_W[s], std=0.02 / math.sqrt(max(L - s, 1)))
 
-        s_idx, t_idx = _strict_upper_pairs(L)
+        s_idx, t_idx = torch.triu_indices(L, L, offset=1)
         self.register_buffer("_off_s_idx", s_idx, persistent=False)
         self.register_buffer("_off_t_idx", t_idx, persistent=False)
         n_off = int(s_idx.numel())
@@ -174,58 +165,34 @@ class CrossLayerTranscoder(nn.Module):
 
         self.log_threshold = nn.Parameter(torch.full((L, Fdim), cfg.init_log_threshold))
 
-    def _preact(self, pre_mlp: torch.Tensor) -> torch.Tensor:
-        return torch.einsum("nld,lfd->nlf", pre_mlp, self.enc_weight) + self.enc_bias
-
-    def _theta_like(self, ref: torch.Tensor) -> torch.Tensor:
-        return self.log_threshold.exp().to(ref.dtype)
-
-    def _bandwidth_like(self, theta: torch.Tensor) -> torch.Tensor:
-        return theta.detach() * self.cfg.jumprelu_bandwidth_frac
-
     def encode(self, pre_mlp: torch.Tensor) -> torch.Tensor:
-        preact = self._preact(pre_mlp).relu()
-        theta = self._theta_like(preact)
-        return _JumpReLU.apply(preact, theta, self._bandwidth_like(theta))
+        preact = (torch.einsum("nld,lfd->nlf", pre_mlp, self.enc_weight) + self.enc_bias).relu()
+        theta = self.log_threshold.exp().to(preact.dtype)
+        return _JumpReLU.apply(preact, theta, theta.detach() * self.cfg.jumprelu_bandwidth_frac)
 
     def _off_diagonal_contribution(self, features: torch.Tensor) -> torch.Tensor:
-        """Return (n, L, D) — sum of cross-layer writes into each target layer.
+        """The sum of cross-layer writes into each target layer, (n, L, D).
 
-        Iterates over source layers rather than materializing the full
-        ``(n, N_off, F)`` gather. With L=8, F=8192 and an 8K-token chunk that
-        gather alone is ~7.5 GB; the per-source view ``features[:, s, :]`` is
-        ``(n, F)`` and the per-source output stack is ``(num_targets, n, D)``,
-        keeping peak memory bounded so this fits on small GPUs (e.g. V100 16GB).
+        One source layer at a time: gathering all pairs at once would take
+        about 7.5 GB for L=8, F=8192 and 8K tokens.
         """
         L = self.cfg.n_layers
         n = features.shape[0]
         accum = features.new_zeros(n, L, self.cfg.dim)
-        if self._off_s_idx.numel() == 0:
-            return accum
-
-        s_idx = self._off_s_idx
-        t_idx = self._off_t_idx
-
-        for s in range(L):
-            pair_mask = (s_idx == s)
-            if not bool(pair_mask.any()):
-                continue
-            pair_ids = pair_mask.nonzero(as_tuple=False).flatten()
-            targets = t_idx.index_select(0, pair_ids)            # (num_t,)
+        for s in range(L - 1):
+            pair_ids = (self._off_s_idx == s).nonzero().flatten()
+            targets = self._off_t_idx[pair_ids]                  # (num_t,)
             feats_s = features[:, s, :]                          # (n, F)
 
             if self.off_blocks is not None:
                 blocks_s = self.off_blocks.index_select(0, pair_ids)   # (num_t, F, D)
                 out_s = torch.matmul(feats_s.unsqueeze(0), blocks_s)   # (num_t, n, D)
             else:
-                assert self.off_U is not None and self.off_V is not None
                 U_s = self.off_U.index_select(0, pair_ids)             # (num_t, F, r)
                 tmp = torch.matmul(feats_s.unsqueeze(0), U_s)          # (num_t, n, r)
                 out_s = torch.matmul(tmp, self.off_V[s])               # (num_t, n, D)
 
-            # Under autocast the matmul output downcasts; accum keeps the dtype
-            # of `features` (fp32, since the JumpReLU custom autograd Function
-            # isn't autocast-aware). index_add_ requires matching dtypes.
+            # Autocast lowers the dtype of the matmul, and index_add_ needs equal dtypes.
             out_s = out_s.to(accum.dtype)
             accum.index_add_(1, targets, out_s.transpose(0, 1))         # (n, num_t, D)
         return accum
@@ -234,21 +201,9 @@ class CrossLayerTranscoder(nn.Module):
         diag = torch.einsum("nlf,lfd->nld", features, self.diag_W)
         return diag + self._off_diagonal_contribution(features) + self.dec_bias
 
-    def _diagonal_decoder_norm(self) -> torch.Tensor:
-        """L2 norm of each same-layer decoder vector, shape (L, F)."""
-        return self.diag_W.float().norm(dim=-1)
-
     def _sparsity(self, features: torch.Tensor) -> torch.Tensor:
-        per_layer_std = self.per_layer_std.view(1, self.cfg.n_layers, 1)
-        contribution = features.float() * self._diagonal_decoder_norm().view(
-            1, self.cfg.n_layers, self.cfg.n_features
-        )
-        normalized_contribution = contribution / per_layer_std
-        return (
-            torch.tanh(normalized_contribution / self.cfg.sparsity_tanh_contribution_scale)
-            .sum(dim=(-2, -1))
-            .mean()
-        )
+        contribution = features.float() * self.diag_W.float().norm(dim=-1) / self.per_layer_std.view(-1, 1)
+        return torch.tanh(contribution / self.cfg.sparsity_tanh_contribution_scale).sum(dim=(-2, -1)).mean()
 
     def forward(self, pre_mlp: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         features = self.encode(pre_mlp)
@@ -270,8 +225,7 @@ class CrossLayerTranscoder(nn.Module):
         features = self.encode(pre_mlp)
         recon = self.decode(features)
 
-        per_layer_std = self.per_layer_std.view(1, self.cfg.n_layers, 1)
-        recon_err = ((recon.float() - mlp_out.float()) / per_layer_std).pow(2).sum(dim=-1).mean()
+        recon_err = ((recon.float() - mlp_out.float()) / self.per_layer_std.view(-1, 1)).pow(2).sum(dim=-1).mean()
         sparsity = self._sparsity(features)
         total = recon_err + self.cfg.sparsity_coef * sparsity
 
@@ -437,7 +391,6 @@ def _decoder_block(clt: CrossLayerTranscoder, source_layer: int, target_layer: i
     pair_idx = int(pair.item())
     if clt.off_blocks is not None:
         return clt.off_blocks[pair_idx]
-    assert clt.off_U is not None and clt.off_V is not None
     return clt.off_U[pair_idx] @ clt.off_V[source_layer]
 
 

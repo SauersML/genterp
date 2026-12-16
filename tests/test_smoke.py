@@ -224,7 +224,7 @@ def test_hierarchical_embedding_warm_start_is_bit_exact():
     atoms = torch.randint(low=1, high=32, size=(4, 7))
 
     flat_out = flat(atoms)
-    flat_weight = flat.effective_weight()
+    flat_weight = flat.weight
 
     # Build hierarchical with the same leaf params + a non-trivial ancestor table.
     hier = AtomEmbedding(32, 16, n_ancestor_rows=5)
@@ -240,7 +240,7 @@ def test_hierarchical_embedding_warm_start_is_bit_exact():
 
     assert hier.has_ancestors()
     assert torch.equal(hier(atoms), flat_out)
-    assert torch.equal(hier.effective_weight(), flat_weight)
+    assert torch.equal(hier.weight, flat_weight)
 
     # Now perturb the ancestor embeddings and confirm the output changes —
     # i.e. the hierarchical path is wired in, just zero-suppressed at init.
